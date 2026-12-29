@@ -1,0 +1,757 @@
+/// Product A spike: computed properties on records with deps-driven recompute.
+/// Formulas are parsed once into arena ASTs; evaluation is tracked; an edit
+/// only recomputes properties whose dependencies (transitively) include it.
+///   blood run
+namespace computed
+
+/// Failures raised by sheet construction and edits (bad formula, dependency
+/// cycle, malformed cache snapshot).
+pub enum EngineError {
+    BadFormula(formula.Error)
+    Cycle(str)
+    BadCache
+}
+
+/// Human-readable text for a sheet error.
+pub fn EngineError.text(e: EngineError) -> str {
+    match e {
+        .BadFormula(err) => "parse error: ${formula.error_text(err)}",
+        .Cycle(name) => "dependency cycle at ${name}",
+        .BadCache => "invalid cache snapshot",
+    }
+}
+
+/// A computed property rule attached to a record.
+pub struct Rule {
+    /// Name of the computed property produced by this rule.
+    pub property: str
+    /// Dialect used to parse `expr`.
+    pub dialect: formula.Dialect
+    /// Formula source text.
+    pub expr: str
+}
+
+/// Evaluated state of one computed property in a sheet.
+pub struct Property {
+    /// Property name.
+    pub name: str
+    /// Dialect of the rule.
+    pub dialect: formula.Dialect
+    /// Canonical rule source.
+    pub expr: str
+    ast: formula.Formula
+    static_fields: Vec<str>
+    calls: Vec<str>
+    deps: Vec<str>
+    /// Last evaluated value (may be `Value.Err`, e.g. a parse or runtime error).
+    pub value: formula.Value
+    /// "computed" or "cached".
+    pub status: str
+}
+
+/// A record's computed-property sheet.
+pub struct Sheet {
+    ctx: formula.Context
+    props: Vec<Property>
+    order: Vec<u64>
+    last_recomputed: Vec<str>
+}
+
+fn parse_rule(rule: Rule) -> Property fails { EngineError } {
+    let ast = match try formula.parse(rule.expr, rule.dialect) {
+        .Ok(f) => f,
+        .Err(e) => fail EngineError.BadFormula(e),
+    }
+    let info = formula.inspect(ast)
+    let fields = Vec.new<str>()
+    for fr in info.fields {
+        fields.push(fr.key.clone())
+    }
+    let calls = Vec.new<str>()
+    for c in info.calls {
+        calls.push(c.clone())
+    }
+    Property {
+        name: rule.property.clone(),
+        dialect: rule.dialect,
+        expr: rule.expr.clone(),
+        ast,
+        static_fields: fields,
+        calls,
+        deps: Vec.new(),
+        value: formula.Value.Null,
+        status: "pending",
+    }
+}
+
+fn depends_on_prop(prop: Property, other_name: str) -> bool {
+    let key = "record.${other_name}"
+    for d in prop.static_fields {
+        if d == key { return true }
+    }
+    false
+}
+
+fn topo_order(props: Vec<Property>) -> Vec<u64> fails { EngineError } {
+    let n = props.len()
+    let order = Vec.new<u64>()
+    let done = Set.new<u64>()
+    loop {
+        let progress = false
+        let i: u64 = 0
+        while i < n {
+            if !done.contains(i) {
+                let ready = true
+                let j: u64 = 0
+                while j < n {
+                    if j != i && depends_on_prop(props[i], props[j].name) {
+                        if !done.contains(j) { ready = false }
+                    }
+                    j += 1
+                }
+                if ready {
+                    order.push(i)
+                    done.insert(i)
+                    progress = true
+                }
+            }
+            i += 1
+        }
+        if order.len() == n { break }
+        if !progress {
+            let stuck = ""
+            let k: u64 = 0
+            while k < n {
+                if !done.contains(k) {
+                    stuck = props[k].name.clone()
+                    break
+                }
+                k += 1
+            }
+            fail EngineError.Cycle(stuck)
+        }
+    }
+    order
+}
+
+fn eval_into(mut props: Vec<Property>, mut ctx: formula.Context, idx: u64, status: str) -> () fails { EngineError } {
+    let limits = formula.Limits { max_depth: 64, fuel: 100_000 }
+    let reg = formula.Registry.new()
+    reg.register_lists()
+    let res = try formula.evaluate_tracked_in(props[idx].ast, ctx, reg, limits)
+    match res {
+        .Ok(pair) => {
+            let (val, deps) = pair
+            let name = props[idx].name.clone()
+            let keys = formula.Deps.keys(deps)
+            ctx.set(name, formula.clone_value(val))
+            props[idx].value = val
+            props[idx].deps = keys
+            props[idx].status = status.clone()
+        }
+        .Err(e) => fail EngineError.BadFormula(e),
+    }
+}
+
+/// Parse every rule once, topologically order computed-on-computed fields, and
+/// evaluate the initial pass.
+pub fn Sheet.new(move base: formula.Context, rules: Vec<Rule>) -> Sheet fails { EngineError } {
+    let ctx = base
+    let props = Vec.new<Property>()
+    for r in rules {
+        props.push(parse_rule(r)?)
+    }
+    let order = topo_order(props)?
+    let oi: u64 = 0
+    while oi < order.len() {
+        let idx = order[oi]
+        eval_into(mut props, mut ctx, idx, "computed")?
+        oi += 1
+    }
+    Sheet { ctx, props, order, last_recomputed: Vec.new() }
+}
+
+/// Serialize evaluated property values, canonical formulas, dependency keys
+/// and current dependency values to compact JSON so another process can reuse
+/// them with `Sheet.new_cached`. `Err` properties are skipped (re-evaluated).
+pub fn Sheet.snapshot(s: Sheet) -> str {
+    let root = Map.new<str, formula.Value>()
+    for p in s.props {
+        let skip = match p.value {
+            .Err(_) => true,
+            _ => false,
+        }
+        if !skip {
+            let entry = Map.new<str, formula.Value>()
+            entry.insert("formula", .Str(formula.serialize(p.ast, p.dialect)))
+            let deps = Vec.new<formula.Value>()
+            let vals = Vec.new<formula.Value>()
+            for d in p.deps {
+                deps.push(.Str(d.clone()))
+                vals.push(formula.resolve_dep(s.ctx, d))
+            }
+            entry.insert("deps", .List(deps))
+            entry.insert("dep_values", .List(vals))
+            entry.insert("value", formula.clone_value(p.value))
+            root.insert(p.name.clone(), .Obj(entry))
+        }
+    }
+    formula.to_json(.Obj(root))
+}
+
+fn cache_lookup(cache: formula.Value, name: str, canonical: str, ctx: formula.Context) -> Option<(formula.Value, Vec<str>)> {
+    let entry = match cache {
+        .Obj(m) => match m.get_view(name) {
+            .Some(e) => e,
+            .None => return .None,
+        },
+        _ => return .None,
+    }
+    match entry {
+        .Obj(em) => {
+            let f_ok = match em.get_view("formula") {
+                .Some(fv) => match fv {
+                    .Str(fs) => fs == canonical,
+                    _ => false,
+                },
+                .None => false,
+            }
+            if !f_ok { return .None }
+            let ds = match em.get_view("deps") { .Some(v) => v, .None => return .None }
+            let vs = match em.get_view("dep_values") { .Some(v) => v, .None => return .None }
+            match (ds, vs) {
+                (.List(dlist), .List(vlist)) => {
+                    if dlist.len() != vlist.len() { return .None }
+                    let keys = Vec.new<str>()
+                    let i: u64 = 0
+                    while i < dlist.len() {
+                        let key = match dlist.get_view(i) {
+                            .Some(kv) => match kv {
+                                .Str(ks) => ks.clone(),
+                                _ => return .None,
+                            },
+                            .None => return .None,
+                        }
+                        let cached = match vlist.get_view(i) {
+                            .Some(vv) => formula.clone_value(vv),
+                            .None => return .None,
+                        }
+                        let now = formula.resolve_dep(ctx, key)
+                        if formula.to_json(now) != formula.to_json(cached) { return .None }
+                        keys.push(key)
+                        i += 1
+                    }
+                    let value = match em.get_view("value") {
+                        .Some(vv) => formula.clone_value(vv),
+                        .None => return .None,
+                    }
+                    .Some((value, keys))
+                }
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Like `Sheet.new`, but reuses matching cached properties from a snapshot
+/// (`Sheet.snapshot`). A property is reused only when its canonical formula
+/// and every current dependency value match the snapshot; reused properties
+/// get status "cached" and newly evaluated ones are listed in
+/// `last_recomputed`.
+pub fn Sheet.new_cached(move base: formula.Context, rules: Vec<Rule>, snapshot: str) -> Sheet fails { EngineError } {
+    let ctx = base
+    let props = Vec.new<Property>()
+    for r in rules {
+        props.push(parse_rule(r)?)
+    }
+    let order = topo_order(props)?
+    let cache = match try formula.parse_json(snapshot) {
+        .Ok(v) => v,
+        .Err(_) => fail EngineError.BadCache,
+    }
+    let is_obj = match cache {
+        .Obj(_) => true,
+        _ => false,
+    }
+    if !is_obj { fail EngineError.BadCache }
+    let evaluated = Vec.new<str>()
+    let oi: u64 = 0
+    while oi < order.len() {
+        let idx = order[oi]
+        let name = props[idx].name.clone()
+        let canonical = formula.serialize(props[idx].ast, props[idx].dialect)
+        let hit = cache_lookup(cache, name, canonical, ctx)
+        match hit {
+            .Some(pair) => {
+                let (val, keys) = pair
+                ctx.set(name, formula.clone_value(val))
+                props[idx].value = val
+                props[idx].deps = keys
+                props[idx].status = "cached"
+            }
+            .None => {
+                eval_into(mut props, mut ctx, idx, "computed")?
+                evaluated.push(name)
+            }
+        }
+        oi += 1
+    }
+    Sheet { ctx, props, order, last_recomputed: evaluated }
+}
+
+fn prop_affected(prop: Property, changed: str, dirty: Vec<str>) -> bool {
+    let prefix = "${changed}."
+    for d in prop.deps {
+        if d == changed || d.starts_with(prefix) { return true }
+        for name in dirty {
+            if d == "record.${name}" { return true }
+        }
+    }
+    false
+}
+
+fn recompute_from(mut s: Sheet, changed: str) -> () fails { EngineError } {
+    let dirty = Vec.new<str>()
+    let oi: u64 = 0
+    while oi < s.order.len() {
+        let idx = s.order[oi]
+        if prop_affected(s.props[idx], changed, dirty) {
+            let name = s.props[idx].name.clone()
+            eval_into(mut s.props, mut s.ctx, idx, "recomputed")?
+            dirty.push(name)
+        } else {
+            s.props[idx].status = "cached"
+        }
+        oi += 1
+    }
+    s.last_recomputed = dirty
+}
+
+/// Apply a source-field edit, then recompute only affected properties in
+/// dependency order; untouched ones stay cached.
+pub fn Sheet.set_field(mut s: Sheet, field: str, move v: formula.Value) -> () fails { EngineError } {
+    s.ctx.set(field, v)
+    let changed = "record.${field}"
+    recompute_from(mut s, changed)?
+}
+
+/// Replace a hydrated linked record; properties with `link:<id>` deps recompute.
+pub fn Sheet.set_link(mut s: Sheet, id: str, move v: formula.Value) -> () fails { EngineError } {
+    s.ctx.set_link(id, v)
+    let changed = "link:${id}"
+    recompute_from(mut s, changed)?
+}
+
+/// Number of computed properties in the sheet.
+pub fn Sheet.len(s: Sheet) -> u64 {
+    s.props.len()
+}
+
+/// Property names in sheet declaration order.
+pub fn Sheet.names(s: Sheet) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in s.props {
+        out.push(p.name.clone())
+    }
+    out
+}
+
+fn find_prop(props: Vec<Property>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < props.len() {
+        if props[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Current value of `name`, or `Value.Null` when the property is unknown.
+pub fn Sheet.value(s: Sheet, name: str) -> formula.Value {
+    match find_prop(s.props, name) {
+        .Some(i) => formula.clone_value(s.props[i].value),
+        .None => .Null,
+    }
+}
+
+/// Display text of `name`'s value (`Err` renders as "Err(kind)").
+pub fn Sheet.text_of(s: Sheet, name: str) -> str {
+    match find_prop(s.props, name) {
+        .Some(i) => formula.value_to_str(s.props[i].value),
+        .None => "",
+    }
+}
+
+/// "computed" if evaluated in the last pass, "cached" if reused/carried over,
+/// or "" when the property is unknown.
+pub fn Sheet.status_of(s: Sheet, name: str) -> str {
+    match find_prop(s.props, name) {
+        .Some(i) => s.props[i].status.clone(),
+        .None => "",
+    }
+}
+
+/// Runtime dependency keys recorded for `name` (empty when unknown).
+pub fn Sheet.deps_of(s: Sheet, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match find_prop(s.props, name) {
+        .Some(i) => {
+            for d in s.props[i].deps { out.push(d.clone()) }
+        }
+        .None => (),
+    }
+    out.sort()
+    out
+}
+
+/// Static field keys referenced by `name`'s formula (empty when unknown).
+pub fn Sheet.fields_of(s: Sheet, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match find_prop(s.props, name) {
+        .Some(i) => {
+            for d in s.props[i].static_fields { out.push(d.clone()) }
+        }
+        .None => (),
+    }
+    out.sort()
+    out
+}
+
+/// Functions called by `name`'s formula (empty when unknown).
+pub fn Sheet.calls_of(s: Sheet, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match find_prop(s.props, name) {
+        .Some(i) => {
+            for c in s.props[i].calls { out.push(c.clone()) }
+        }
+        .None => (),
+    }
+    out.sort()
+    out
+}
+
+/// Names evaluated in the most recent pass/edit, in evaluation order.
+pub fn Sheet.last_recomputed(s: Sheet) -> Vec<str> {
+    let out = Vec.new<str>()
+    for n in s.last_recomputed {
+        out.push(n.clone())
+    }
+    out
+}
+
+// ─────────────────────────── workbench ───────────────────────────
+
+fn sample_ctx() -> formula.Context {
+    let ctx = formula.Context.new()
+    ctx.set("price", .List([.Num(12.5)]))
+    ctx.set("quantity", .Num(2.0))
+    ctx.set("item", .Str("Widget"))
+    let customer = Map.new<str, formula.Value>()
+    customer.insert("discount", .List([.Num(0.1)]))
+    ctx.set("customer", .Obj(customer))
+    let items = Vec.new<formula.Value>()
+    let it1 = Map.new<str, formula.Value>()
+    it1.insert("amount", .Num(5.0))
+    items.push(.Obj(it1))
+    let it2 = Map.new<str, formula.Value>()
+    it2.insert("amount", .List([.Num(7.5)]))
+    items.push(.Obj(it2))
+    ctx.set("lineItems", .List(items))
+    ctx.set("customerId", .Str("c_42"))
+    let linked = Map.new<str, formula.Value>()
+    linked.insert("tier", .Str("gold"))
+    ctx.set_link("c_42", .Obj(linked))
+    ctx
+}
+
+fn sample_rules() -> Vec<Rule> {
+    let rules = Vec.new<Rule>()
+    rules.push(Rule { property: "lineTotal", dialect: .CmsBrace, expr: "{price} * {quantity}" })
+    rules.push(Rule { property: "discount", dialect: .PbCompat, expr: "@customer.discount * @lineTotal" })
+    rules.push(Rule { property: "total", dialect: .KernelFn, expr: r"$sub($lineTotal, $discount)" })
+    rules.push(Rule { property: "label", dialect: .KernelFn, expr: r#"$concat("Invoice: ", $quantity, " x ", $item, " | total ", $total)"# })
+    rules.push(Rule { property: "broken", dialect: .KernelFn, expr: r"$add($total, $nope())" })
+    rules.push(Rule { property: "extras", dialect: .KernelFn, expr: r#"$sum($pluck($lineItems, "amount"))"# })
+    rules.push(Rule { property: "itemCount", dialect: .KernelFn, expr: r"$count($lineItems)" })
+    rules.push(Rule { property: "tier", dialect: .KernelFn, expr: r#"$get($customerId, "tier")"# })
+    rules.push(Rule { property: "tierLine", dialect: .KernelFn, expr: r#"$concat("tier: ", $tier)"# })
+    rules
+}
+
+fn join_list(xs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    for x in xs {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(x)
+        i += 1
+    }
+    b.finish()
+}
+
+fn print_pass(s: Sheet) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for name in s.names() {
+        let val = s.text_of(name)
+        let st = s.status_of(name)
+        let deps = join_list(s.deps_of(name))
+        std.sys.Stdio.write_out("  ${name} = ${val}   [${st}]  deps=[${deps}]\n")?
+    }
+}
+
+fn print_edit(s: Sheet, heading: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let recomputed = join_list(s.last_recomputed())
+    std.sys.Stdio.write_out("\n${heading}\n  recomputed: [${recomputed}]\n")?
+    print_pass(s)?
+}
+
+/// Workbench: evaluate, edit fields/links and show which properties recompute.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, EngineError } {
+    let sheet = Sheet.new(move sample_ctx(), sample_rules())?
+    std.sys.Stdio.write_out("computed properties workbench\nrecord: price=12.5 quantity=2 item=Widget customer.discount=0.1 lineItems=2\nlink: c_42 = {tier: gold}\n\ninitial pass\n")?
+    print_pass(sheet)?
+
+    std.sys.Stdio.write_out("\nstatic inspect (no evaluation)\n")?
+    std.sys.Stdio.write_out("  total calls = [${join_list(sheet.calls_of("total"))}] fields = [${join_list(sheet.fields_of("total"))}]\n")?
+    std.sys.Stdio.write_out("  label calls = [${join_list(sheet.calls_of("label"))}]\n")?
+
+    let editable = sheet
+    editable.set_field("item", .Str("Gadget"))?
+    print_edit(editable, "edit item := Gadget")?
+
+    editable.set_field("quantity", .Num(3.0))?
+    print_edit(editable, "edit quantity := 3")?
+
+    editable.set_field("price", .Num(20.0))?
+    print_edit(editable, "edit price := 20")?
+
+    let platinum = Map.new<str, formula.Value>()
+    platinum.insert("tier", .Str("platinum"))
+    editable.set_link("c_42", .Obj(platinum))?
+    print_edit(editable, "edit linked record c_42 := {tier: platinum}")?
+
+    let new_items = Vec.new<formula.Value>()
+    let only = Map.new<str, formula.Value>()
+    only.insert("amount", .Num(9.0))
+    new_items.push(.Obj(only))
+    editable.set_field("lineItems", .List(new_items))?
+    print_edit(editable, "edit lineItems := [{amount: 9}]")?
+    let _ = editable.len()
+    let _ = editable.value("total")
+}
+
+// ─────────────────────────── tests ───────────────────────────
+
+priv fn num(v: formula.Value) -> f64 {
+    match v {
+        .Num(n) => n,
+        _ => -1.0,
+    }
+}
+
+priv fn has(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+priv fn base_ctx() -> formula.Context {
+    let ctx = formula.Context.new()
+    ctx.set("price", .List([.Num(12.5)]))
+    ctx.set("quantity", .Num(2.0))
+    ctx.set("item", .Str("Widget"))
+    ctx.set("small", .Num(1.0))
+    ctx.set("big", .Num(2.0))
+    let customer = Map.new<str, formula.Value>()
+    customer.insert("discount", .List([.Num(0.1)]))
+    ctx.set("customer", .Obj(customer))
+    let items = Vec.new<formula.Value>()
+    let it1 = Map.new<str, formula.Value>()
+    it1.insert("amount", .Num(5.0))
+    items.push(.Obj(it1))
+    let it2 = Map.new<str, formula.Value>()
+    it2.insert("amount", .List([.Num(7.5)]))
+    items.push(.Obj(it2))
+    ctx.set("lineItems", .List(items))
+    ctx.set("customerId", .Str("c_42"))
+    let linked = Map.new<str, formula.Value>()
+    linked.insert("tier", .Str("gold"))
+    ctx.set_link("c_42", .Obj(linked))
+    ctx
+}
+
+priv fn setup() -> Sheet fails { EngineError } {
+    Sheet.new(move base_ctx(), sample_rules())?
+}
+
+test "sheet computes in dependency order" {
+    let s = setup()?
+    assert num(s.value("lineTotal")) == 25.0
+    assert num(s.value("discount")) == 2.5
+    assert num(s.value("total")) == 22.5
+    assert s.text_of("label") == "Invoice: 2 x Widget | total 22.5"
+    assert match s.value("broken") {
+        .Err(e) => e.kind is .UnknownFunction(n) && n == r"$nope",
+        _ => false,
+    }
+    assert s.status_of("lineTotal") == "computed"
+}
+
+test "edit recomputes only dependents" {
+    let s = setup()?
+    s.set_field("item", .Str("Gadget"))?
+    let rec = s.last_recomputed()
+    assert rec.len() == 1 && rec[0] == "label"
+    assert s.status_of("lineTotal") == "cached"
+    assert s.status_of("label") == "recomputed"
+    assert s.text_of("label") == "Invoice: 2 x Gadget | total 22.5"
+    s.set_field("quantity", .Num(3.0))?
+    assert num(s.value("lineTotal")) == 37.5
+    assert num(s.value("total")) == 33.75
+    assert s.text_of("label") == "Invoice: 3 x Gadget | total 33.75"
+    assert s.last_recomputed().len() == 5
+}
+
+test "static inspect lists fields and calls" {
+    let s = setup()?
+    let ff = s.fields_of("discount")
+    assert has(ff, "record.customer.discount") && has(ff, "record.lineTotal")
+    let calls = s.calls_of("total")
+    assert calls.len() == 1 && calls[0] == r"$sub"
+    let lc = s.calls_of("label")
+    assert lc.len() == 1 && lc[0] == r"$concat"
+}
+
+test "runtime deps drive recompute for lazy branches" {
+    let rules = Vec.new<Rule>()
+    rules.push(Rule { property: "flag", dialect: .KernelFn, expr: r"$if($gt($price, 100), $big, $small)" })
+    let s = Sheet.new(move base_ctx(), rules)?
+    let deps = s.deps_of("flag")
+    assert has(deps, "record.price") && has(deps, "record.small") && !has(deps, "record.big")
+    assert has(s.fields_of("flag"), "record.big")
+    s.set_field("big", .Num(9.0))?
+    assert s.last_recomputed().len() == 0
+    assert num(s.value("flag")) == 1.0
+    s.set_field("price", .Num(200.0))?
+    assert s.last_recomputed().len() == 1
+    assert num(s.value("flag")) == 9.0
+    assert has(s.deps_of("flag"), "record.big")
+    assert !has(s.deps_of("flag"), "record.small")
+    s.set_field("small", .Num(7.0))?
+    assert s.last_recomputed().len() == 0
+    s.set_field("big", .Num(11.0))?
+    assert s.last_recomputed().len() == 1
+    assert num(s.value("flag")) == 11.0
+}
+
+test "cycle is rejected" {
+    let rules = Vec.new<Rule>()
+    rules.push(Rule { property: "a", dialect: .CmsBrace, expr: "{b} + 1" })
+    rules.push(Rule { property: "b", dialect: .CmsBrace, expr: "{a} + 1" })
+    let r = try Sheet.new(move base_ctx(), rules)
+    assert match r {
+        .Ok(_) => false,
+        .Err(e) => e is .Cycle(name) && (name == "a" || name == "b"),
+    }
+}
+
+test "parse error carries span" {
+    let rules = Vec.new<Rule>()
+    rules.push(Rule { property: "bad", dialect: .CmsBrace, expr: "{price" })
+    let r = try Sheet.new(move base_ctx(), rules)
+    assert match r {
+        .Ok(_) => false,
+        .Err(e) => e is .BadFormula(err) && err.kind is .UnclosedBrace && err.span.start == 0 && err.span.end == 1,
+    }
+}
+
+test "list aggregates and linked records recompute" {
+    let s = setup()?
+    assert num(s.value("extras")) == 12.5
+    assert num(s.value("itemCount")) == 2.0
+    assert s.text_of("tier") == "gold"
+    assert s.text_of("tierLine") == "tier: gold"
+    let td = s.deps_of("tier")
+    assert has(td, "link:c_42.tier")
+    // editing the linked record recomputes link consumers + downstream computed field
+    let platinum = Map.new<str, formula.Value>()
+    platinum.insert("tier", .Str("platinum"))
+    s.set_link("c_42", .Obj(platinum))?
+    let rec = s.last_recomputed()
+    assert rec.len() == 2 && has(rec, "tier") && has(rec, "tierLine")
+    assert s.text_of("tierLine") == "tier: platinum"
+    assert s.status_of("extras") == "cached"
+    // editing the list field recomputes only the list aggregates
+    let items = Vec.new<formula.Value>()
+    let only = Map.new<str, formula.Value>()
+    only.insert("amount", .Num(9.0))
+    items.push(.Obj(only))
+    s.set_field("lineItems", .List(items))?
+    let rec2 = s.last_recomputed()
+    assert rec2.len() == 2 && has(rec2, "extras") && has(rec2, "itemCount")
+    assert num(s.value("extras")) == 9.0
+    assert num(s.value("itemCount")) == 1.0
+    assert s.status_of("tier") == "cached"
+}
+
+test "cache snapshot reuses unchanged properties" {
+    let s = setup()?
+    let snap = s.snapshot()
+    let s2 = Sheet.new_cached(move sample_ctx(), sample_rules(), snap)?
+    let rec = s2.last_recomputed()
+    assert rec.len() == 1 && rec[0] == "broken"
+    assert s2.status_of("lineTotal") == "cached"
+    assert s2.status_of("total") == "cached"
+    assert s2.status_of("broken") == "computed"
+    assert num(s2.value("lineTotal")) == 25.0
+    assert s2.text_of("label") == s.text_of("label")
+    assert has(s2.deps_of("tier"), "link:c_42.tier")
+    assert has(s2.deps_of("total"), "record.lineTotal")
+    assert has(s2.fields_of("label"), "record.item")
+}
+
+test "cache invalidates on changed source and link values" {
+    let s = setup()?
+    let snap = s.snapshot()
+    let ctx = sample_ctx()
+    ctx.set("quantity", .Num(3.0))
+    let s2 = Sheet.new_cached(move ctx, sample_rules(), snap)?
+    let rec = s2.last_recomputed()
+    assert has(rec, "lineTotal") && has(rec, "discount") && has(rec, "total") && has(rec, "label")
+    assert !has(rec, "extras") && !has(rec, "itemCount") && !has(rec, "tier") && !has(rec, "tierLine")
+    assert num(s2.value("lineTotal")) == 37.5
+    assert s2.status_of("extras") == "cached"
+    assert s2.text_of("extras") == "12.5"
+    let ctx2 = sample_ctx()
+    let p = Map.new<str, formula.Value>()
+    p.insert("tier", .Str("platinum"))
+    ctx2.set_link("c_42", .Obj(p))
+    let s3 = Sheet.new_cached(move ctx2, sample_rules(), snap)?
+    let rec3 = s3.last_recomputed()
+    assert has(rec3, "tier") && has(rec3, "tierLine")
+    assert !has(rec3, "extras") && !has(rec3, "lineTotal")
+    assert s3.text_of("tier") == "platinum"
+    assert s3.text_of("tierLine") == "tier: platinum"
+}
+
+test "cache invalidates when formula text changes" {
+    let s = setup()?
+    let snap = s.snapshot()
+    let rules = sample_rules()
+    rules[0] = Rule { property: "lineTotal", dialect: .CmsBrace, expr: "{price} * {quantity} + 1" }
+    let s2 = Sheet.new_cached(move sample_ctx(), rules, snap)?
+    let rec = s2.last_recomputed()
+    assert has(rec, "lineTotal") && has(rec, "total")
+    assert num(s2.value("lineTotal")) == 26.0
+    assert s2.status_of("extras") == "cached"
+    assert s2.status_of("tier") == "cached"
+}
+
+test "bad cache snapshot is rejected" {
+    let r1 = try Sheet.new_cached(move sample_ctx(), sample_rules(), "not json")
+    assert match r1 { .Ok(_) => false, .Err(e) => e is .BadCache }
+    let r2 = try Sheet.new_cached(move sample_ctx(), sample_rules(), r#"[{"a":1}]"#)
+    assert match r2 { .Ok(_) => false, .Err(e) => e is .BadCache }
+    let r3 = try Sheet.new_cached(move sample_ctx(), sample_rules(), "{}")
+    assert match r3 { .Ok(_) => true, .Err(_) => false }
+}

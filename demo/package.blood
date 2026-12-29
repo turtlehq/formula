@@ -1,0 +1,7 @@
+/// Runnable dialect tour for formula.
+Package {
+    name: "formula.demo"
+    entry: "demo.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "formula" }]
+}

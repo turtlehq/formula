@@ -1,0 +1,2328 @@
+/// formula-core v1 (Blood profile) — formula parser, evaluator and serializer.
+/// Nested JSON context, arena AST, JS number formatting, dependency tracking,
+/// lazy $if + Value.Err, spans + versioned registry, parse/eval budgets.
+namespace formula
+
+/// Expression syntax dialect. `KernelFn` is `$fn(...)` call-tree style,
+/// `CmsBrace` uses `{field}` interpolation, `PbCompat` uses `@field` and
+/// supports comparisons, boolean operators and string literals.
+@derive(Copy, Eq)
+pub enum Dialect {
+    KernelFn
+    CmsBrace
+    PbCompat
+}
+
+/// Which side of the context a field path resolves against.
+@derive(Copy, Eq)
+pub enum Scope {
+    Record
+    Request
+}
+
+/// Binary arithmetic operator in the arena AST.
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+}
+
+/// Comparison operator (numeric, or lexicographic for strings) in `pb-compat`.
+@derive(Copy, Eq)
+pub enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+/// Classification of a PB/CMS-fence expression (mirrors TS classifyPbCompat).
+@derive(Copy, Eq)
+pub enum FormulaClass {
+    CmsNumeric
+    Rich
+    Invalid
+}
+
+/// Wire label for a classification: "cms-numeric", "rich" or "invalid".
+pub fn FormulaClass.name(c: FormulaClass) -> str {
+    match c {
+        .CmsNumeric => "cms-numeric",
+        .Rich => "rich",
+        .Invalid => "invalid",
+    }
+}
+
+/// Half-open byte range `[start, end)` in the source expression.
+@derive(Copy, Eq)
+pub struct Span {
+    /// First byte offset (inclusive).
+    pub start: u64
+    /// Byte offset one past the last byte (exclusive).
+    pub end: u64
+}
+
+/// Kind of parse, budget or runtime failure carried by `Error`.
+pub enum ErrorKind {
+    UnexpectedChar(u8)
+    UnclosedBrace
+    EmptyField
+    BadRef
+    BadPrimary
+    ExpectedParen
+    TrailingTokens
+    BadKernelExpr
+    PbStringForbidden
+    UnterminatedString
+    PbConcatForbidden
+    PbKernelRefForbidden
+    UnknownFunction(str)
+    LambdaNotCallable
+    DepthExceeded
+    FuelExhausted
+}
+
+/// Structured failure with a machine-readable kind and a byte span.
+pub struct Error {
+    /// What went wrong.
+    pub kind: ErrorKind
+    /// Where in the expression it went wrong.
+    pub span: Span
+}
+
+fn err(kind: ErrorKind, start: u64, end: u64) -> Error {
+    Error { kind: clone_kind(kind), span: Span { start, end } }
+}
+
+fn clone_kind(k: ErrorKind) -> ErrorKind {
+    match k {
+        .UnexpectedChar(c) => .UnexpectedChar(c),
+        .UnclosedBrace => .UnclosedBrace,
+        .EmptyField => .EmptyField,
+        .BadRef => .BadRef,
+        .BadPrimary => .BadPrimary,
+        .ExpectedParen => .ExpectedParen,
+        .TrailingTokens => .TrailingTokens,
+        .BadKernelExpr => .BadKernelExpr,
+        .PbStringForbidden => .PbStringForbidden,
+        .UnterminatedString => .UnterminatedString,
+        .PbConcatForbidden => .PbConcatForbidden,
+        .PbKernelRefForbidden => .PbKernelRefForbidden,
+        .UnknownFunction(name) => .UnknownFunction(name.clone()),
+        .LambdaNotCallable => .LambdaNotCallable,
+        .DepthExceeded => .DepthExceeded,
+        .FuelExhausted => .FuelExhausted,
+    }
+}
+
+fn clone_error(e: Error) -> Error {
+    Error { kind: clone_kind(e.kind), span: e.span }
+}
+
+/// Stable identifier for an error kind, e.g. "ExpectedParen" or
+/// "UnknownFunction" (without the payload).
+pub fn error_kind_name(kind: ErrorKind) -> str {
+    match kind {
+        .UnexpectedChar(_) => "UnexpectedChar",
+        .UnclosedBrace => "UnclosedBrace",
+        .EmptyField => "EmptyField",
+        .BadRef => "BadRef",
+        .BadPrimary => "BadPrimary",
+        .ExpectedParen => "ExpectedParen",
+        .TrailingTokens => "TrailingTokens",
+        .BadKernelExpr => "BadKernelExpr",
+        .PbStringForbidden => "PbStringForbidden",
+        .UnterminatedString => "UnterminatedString",
+        .PbConcatForbidden => "PbConcatForbidden",
+        .PbKernelRefForbidden => "PbKernelRefForbidden",
+        .UnknownFunction(_) => "UnknownFunction",
+        .LambdaNotCallable => "LambdaNotCallable",
+        .DepthExceeded => "DepthExceeded",
+        .FuelExhausted => "FuelExhausted",
+    }
+}
+
+/// Human-readable error text; includes the function name for
+/// `UnknownFunction`.
+pub fn error_text(e: Error) -> str {
+    match e.kind {
+        .UnknownFunction(name) => "UnknownFunction(\"${name}\")",
+        other => error_kind_name(other),
+    }
+}
+
+// ─────────────────────────── arena AST ───────────────────────────
+
+/// Index into a `Formula`'s node arena.
+@derive(Copy, Eq)
+pub struct NodeId {
+    raw: u32
+}
+
+/// One expression node in a `Formula` arena. `Field` paths are split into
+/// segments; `Call` names include the leading `$` for kernel builtins.
+pub enum Expr {
+    Number(f64)
+    Null
+    Bool(bool)
+    Str(str)
+    Field { path: Vec<str>, scope: Scope }
+    Bin { op: BinOp, left: NodeId, right: NodeId }
+    Neg(NodeId)
+    Cmp { op: CmpOp, left: NodeId, right: NodeId }
+    And { left: NodeId, right: NodeId }
+    Or { left: NodeId, right: NodeId }
+    Not(NodeId)
+    Lambda { param: str, body: NodeId }
+    Call { name: str, args: Vec<NodeId>, span: Span }
+}
+
+/// Parsed formula: a flat arena of expression nodes and the root node id.
+/// Parse once and evaluate many times; `serialize` renders it back to source.
+pub struct Formula {
+    /// Arena of expression nodes.
+    pub nodes: Vec<Expr>
+    /// Index of the root expression in `nodes`.
+    pub root: NodeId
+}
+
+struct Builder {
+    nodes: Vec<Expr>
+}
+
+fn Builder.new() -> Builder {
+    Builder { nodes: Vec.new() }
+}
+
+fn Builder.push(mut b: Builder, move e: Expr) -> NodeId {
+    let id = NodeId { raw: b.nodes.len().to_u32() }
+    b.nodes.push(e)
+    id
+}
+
+fn Builder.finish(move b: Builder, root: NodeId) -> Formula {
+    Formula { nodes: b.nodes, root }
+}
+
+// ─────────────────────────── values + context ───────────────────────────
+
+/// Runtime value. `Err` carries an evaluation failure as data so lazy `$if`
+/// can ignore the untaken branch without aborting; non-`Err` failures such as
+/// budget exhaustion or parse errors are returned through `fails`.
+pub enum Value {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Obj(Map<str, Value>)
+    List(Vec<Value>)
+    Err(Error)
+}
+
+/// Nested context: top-level keys map to Values; field paths walk `.Obj` nodes.
+/// `links` holds hydrated cross-node records keyed by id (read by `$get`).
+/// Single-element `.List`s stay lists here; unwrap happens at coercion/display.
+pub struct Context {
+    record: Map<str, Value>
+    request: Map<str, Value>
+    links: Map<str, Value>
+    locals: Map<str, Value>
+}
+
+/// Create an empty context with no record, request, link or local bindings.
+pub fn Context.new() -> Context {
+    Context { record: Map.new(), request: Map.new(), links: Map.new(), locals: Map.new() }
+}
+
+/// Add a local binding visible to a lambda body (`$param` / `$param.field`).
+/// Existing locals are copied; record/request/links are shared read-only.
+pub fn Context.with_local(c: Context, name: str, move v: Value) -> Context {
+    let locals = Map.new<str, Value>()
+    for k in c.locals.keys_view() {
+        match c.locals.get_view(k) {
+            .Some(x) => locals.insert(k.clone(), clone_value(x)),
+            .None => (),
+        }
+    }
+    locals.insert(name.clone(), v)
+    Context {
+        record: clone_obj(c.record),
+        request: clone_obj(c.request),
+        links: clone_obj(c.links),
+        locals,
+    }
+}
+
+/// Set a top-level record field (`{key}` / `@key` / `$key`).
+pub fn Context.set(mut c: Context, key: str, move v: Value) {
+    c.record.insert(key.clone(), v)
+}
+
+/// Set a top-level request field (`@request.key`).
+pub fn Context.set_request(mut c: Context, key: str, move v: Value) {
+    c.request.insert(key.clone(), v)
+}
+
+/// Hydrate a linked record under `id` so formulas can reach it with `$get(id, path)`.
+pub fn Context.set_link(mut c: Context, id: str, move v: Value) {
+    c.links.insert(id.clone(), v)
+}
+
+/// Build a new Context with only the top-level record/request fields whose
+/// first path segment appears in `keys` ("record.price", "record.customer.tier",
+/// "request.auth.id", ...). Links are copied only when `keep_links` is true.
+/// Nested allowed paths copy their top-level subtree; the static allow-list is
+/// what keeps disallowed siblings unreachable.
+pub fn Context.project(c: Context, keys: Vec<str>, keep_links: bool) -> Context {
+    let out = Context.new()
+    for key in keys {
+        if key.starts_with("record.") {
+            let parts = split_path(key[7..])
+            let top = parts.get(0) ?? ""
+            match c.record.get_view(top) {
+                .Some(v) => out.set(top, clone_value(v)),
+                .None => (),
+            }
+        } else if key.starts_with("request.") {
+            let parts = split_path(key[8..])
+            let top = parts.get(0) ?? ""
+            match c.request.get_view(top) {
+                .Some(v) => out.set_request(top, clone_value(v)),
+                .None => (),
+            }
+        }
+    }
+    if keep_links {
+        for k in c.links.keys_view() {
+            match c.links.get_view(k) {
+                .Some(v) => out.set_link(k, clone_value(v)),
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+fn clone_obj(m: Map<str, Value>) -> Map<str, Value> {
+    let out = Map.new<str, Value>()
+    for k in m.keys_view() {
+        match m.get_view(k) {
+            .Some(v) => out.insert(k.clone(), clone_value(v)),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn clone_list(xs: Vec<Value>) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    for x in xs {
+        out.push(clone_value(x))
+    }
+    out
+}
+
+/// Deep-copy a value: nested objects, lists and strings are cloned.
+pub fn clone_value(v: Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Num(n) => .Num(n),
+        .Str(s) => .Str(s.clone()),
+        .Obj(m) => .Obj(clone_obj(m)),
+        .List(xs) => .List(clone_list(xs)),
+        .Err(e) => .Err(clone_error(e)),
+    }
+}
+
+fn lookup_key(v: Value, key: str) -> Value {
+    match v {
+        .Obj(m) => match m.get_view(key) {
+            .Some(x) => clone_value(x),
+            .None => .Null,
+        },
+        .Err(e) => .Err(clone_error(e)),
+        _ => .Null,
+    }
+}
+
+fn unwrap_single(v: Value) -> Value {
+    let cur = clone_value(v)
+    loop {
+        match cur {
+            .List(xs) if xs.len() == 1 => {
+                let next: Value = match xs.get_view(0) {
+                    .Some(x) => clone_value(x),
+                    .None => .Null,
+                }
+                cur = next
+            }
+            other => break other,
+        }
+    }
+}
+
+fn resolve_field(ctx: Context, path: Vec<str>, scope: Scope) -> Value {
+    let first = path.get(0) ?? ""
+    if scope is .Record {
+        match ctx.locals.get_view(first) {
+            .Some(lv) => {
+                let mut_lv = clone_value(lv)
+                let i: u64 = 1
+                while i < path.len() {
+                    let key = path.get(i) ?? ""
+                    mut_lv = lookup_key(mut_lv, key)
+                    i += 1
+                }
+                return mut_lv
+            }
+            .None => (),
+        }
+    }
+    let root = match scope {
+        .Record => clone_obj(ctx.record),
+        .Request => clone_obj(ctx.request),
+    }
+    let val = Value.Obj(root)
+    let i: u64 = 0
+    while i < path.len() {
+        let key = path.get(i) ?? ""
+        val = lookup_key(val, key)
+        i += 1
+    }
+    val
+}
+
+fn lookup_path(root: Value, path: str) -> Value {
+    let val = clone_value(root)
+    if path.len() == 0 { return val }
+    let parts = split_path(path)
+    let i: u64 = 0
+    while i < parts.len() {
+        let key = parts.get(i) ?? ""
+        val = lookup_key(val, key)
+        i += 1
+    }
+    val
+}
+
+fn link_id_text(v: Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Num(n) => .Some(number_to_str(n)),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Obj(m) => match m.get_view("@id") {
+            .Some(id) => match id {
+                .Str(s) => .Some(s.clone()),
+                _ => .None,
+            },
+            .None => .None,
+        },
+        .List(xs) => {
+            if xs.len() == 1 {
+                match xs.get_view(0) {
+                    .Some(x) => link_id_text(x),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// A pure JSON-LD reference object: an object whose only member is a string "@id".
+fn ref_id_of(v: Value) -> Option<str> {
+    match v {
+        .Obj(m) => {
+            if m.len() == 1 {
+                match m.get_view("@id") {
+                    .Some(id) => match id {
+                        .Str(s) => .Some(s.clone()),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+fn record_link_dep(mut deps: Set<str>, id: str, parts: Vec<str>, from: u64) {
+    let b = std.text.Builder.new()
+    b.push_str("link:")
+    b.push_str(id)
+    if from < parts.len() {
+        let i = from
+        while i < parts.len() {
+            b.push_byte('.')
+            b.push_str(parts.get(i) ?? "")
+            i += 1
+        }
+    }
+    let _ = deps.insert(b.finish())
+}
+
+/// `$get(id, path)`: walk `path` into the hydrated link, resolving pure
+/// `{"@id": ...}` hops through `ctx.links` as it goes, recording a qualified
+/// `link:<id>.<path>` dependency at every hop.
+fn lookup_link(ctx: Context, id: str, path: str, mut deps: Set<str>) -> Value {
+    let parts = if path.len() == 0 { Vec.new<str>() } else { split_path(path) }
+    record_link_dep(mut deps, id, parts, 0)
+    let cur0 = match ctx.links.get_view(id) {
+        .Some(v) => clone_value(v),
+        .None => return .Null,
+    }
+    let cur = cur0
+    let i: u64 = 0
+    while i < parts.len() {
+        let key = parts.get(i) ?? ""
+        cur = lookup_key(cur, key)
+        if i + 1 < parts.len() {
+            match ref_id_of(cur) {
+                .Some(rid) => {
+                    record_link_dep(mut deps, rid, parts, i + 1)
+                    cur = match ctx.links.get_view(rid) {
+                        .Some(v) => clone_value(v),
+                        .None => .Null,
+                    }
+                }
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    cur
+}
+
+/// Resolve a dependency key ("record.price", "record.customer.tier",
+/// "request.auth.id", "link:c_42.tier") against the current context.
+/// Link keys follow pure `@id` hops like `$get`.
+pub fn resolve_dep(ctx: Context, key: str) -> Value {
+    if key.starts_with("record.") {
+        return resolve_field(ctx, split_path(key[7..]), .Record)
+    }
+    if key.starts_with("request.") {
+        return resolve_field(ctx, split_path(key[8..]), .Request)
+    }
+    if key.starts_with("link:") {
+        let rest = key[5..]
+        match find_byte(rest, '.', 0) {
+            .Some(dot) => {
+                let id = rest[0..dot]
+                let path = rest[dot + 1..]
+                let deps = Set.new<str>()
+                return lookup_link(ctx, id, path, mut deps)
+            }
+            .None => {
+                let deps = Set.new<str>()
+                return lookup_link(ctx, rest, "", mut deps)
+            }
+        }
+    }
+    .Null
+}
+
+// ─────────────────────────── byte + path helpers ───────────────────────────
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_ident(c: u8) -> bool { is_ident_start(c) || is_digit(c) }
+
+fn skip_ws(s: str, i: u64) -> u64 {
+    let j = i
+    while j < s.len() && is_space(s.byte(j)) { j += 1 }
+    j
+}
+
+fn rtrim_ws(s: str, end: u64) -> u64 {
+    let j = end
+    while j > 0 && is_space(s.byte(j - 1)) { j -= 1 }
+    j
+}
+
+fn find_byte(s: str, ch: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ch { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn split_path(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '.' {
+            out.push(raw[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(raw[start..raw.len()].clone())
+    out
+}
+
+fn join_path(path: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    for p in path {
+        if i > 0 { b.push_byte('.') }
+        b.push_str(p)
+        i += 1
+    }
+    b.finish()
+}
+
+fn first_part(path: Vec<str>) -> str {
+    path.get(0) ?? ""
+}
+
+fn dep_key(scope: Scope, path: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(match scope { .Record => "record", .Request => "request" })
+    for p in path {
+        b.push_byte('.')
+        b.push_str(p)
+    }
+    b.finish()
+}
+
+// ─────────────────────────── pb-compat fence ───────────────────────────
+
+fn assert_pb_surface(expr: str) -> () fails { Error } {
+    let i: u64 = 0
+    while i < expr.len() {
+        let c = expr.byte(i)
+        if c == '"' || c == '\'' {
+            let j = i + 1
+            while j < expr.len() && expr.byte(j) != c { j += 1 }
+            if j >= expr.len() { return }
+            i = j + 1
+            continue
+        }
+        if c == '$' && i + 1 < expr.len() && is_ident_start(expr.byte(i + 1)) {
+            fail err(.PbKernelRefForbidden, i, i + 2)
+        }
+        i += 1
+    }
+}
+
+/// Mirror of TS `classifyPbCompat(expr)`: classifies a PB/CMS-fence
+/// expression as `.CmsNumeric`, `.Rich` or `.Invalid` (see `FormulaClass.name`).
+pub fn classify_pb_compat(expr: str) -> FormulaClass {
+    let src = expr.trim()
+    if src.len() == 0 { return .Invalid }
+    // strings or `$kernel` refs anywhere -> rich
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src.byte(i)
+        if c == '"' || c == '\'' { return .Rich }
+        if c == '$' && i + 1 < src.len() && is_ident_start(src.byte(i + 1)) { return .Rich }
+        i += 1
+    }
+    // any function-call shape: ident followed by '(' -> rich
+    let j: u64 = 0
+    while j < src.len() {
+        let c = src.byte(j)
+        if is_ident_start(c) && (j == 0 || !is_ident(src.byte(j - 1))) {
+            let mut_end = j + 1
+            while mut_end < src.len() && is_ident(src.byte(mut_end)) { mut_end += 1 }
+            let k = skip_ws(src, mut_end)
+            if k < src.len() && src.byte(k) == '(' { return .Rich }
+            j = mut_end
+        } else {
+            j += 1
+        }
+    }
+    // strip @word refs; remaining must be cms-numeric charset: digits, space, . + * / ( ) -
+    let m: u64 = 0
+    while m < src.len() {
+        let c = src.byte(m)
+        if c == '@' {
+            let e = m + 1
+            while e < src.len() && is_ident(src.byte(e)) { e += 1 }
+            if e == m + 1 { return .Rich }
+            m = e
+            continue
+        }
+        if !(is_digit(c) || is_space(c) || c == '.' || c == '+' || c == '*' || c == '/' || c == '(' || c == ')' || c == '-') {
+            return .Rich
+        }
+        m += 1
+    }
+    .CmsNumeric
+}
+
+// ─────────────────────────── JSON values ───────────────────────────
+
+fn from_doc(n: std.json.DocNode) -> Value {
+    if std.json.DocNode.is_null(n) { return .Null }
+    if std.json.DocNode.is_bool(n) { return .Bool(std.json.DocNode.as_bool(n) ?? false) }
+    if std.json.DocNode.is_number(n) { return .Num(std.json.DocNode.as_f64(n) ?? 0.0) }
+    if std.json.DocNode.is_str(n) { return .Str(std.json.DocNode.as_str(n) ?? "") }
+    if std.json.DocNode.is_array(n) {
+        let out = Vec.new<Value>()
+        let it = std.json.DocNode.elems(n)
+        while std.json.DocElems.next(mut it, n) is .Some(child) {
+            out.push(from_doc(child))
+        }
+        return .List(out)
+    }
+    if std.json.DocNode.is_object(n) {
+        let out = Map.new<str, Value>()
+        let it = std.json.DocNode.fields(n)
+        while std.json.DocFields.next(mut it, n) is .Some(f) {
+            let k = std.json.DocField.key_str(f)
+            out.insert(k, from_doc(f.value))
+        }
+        return .Obj(out)
+    }
+    .Null
+}
+
+/// Parse JSON text into a Value (object, list, scalar).
+pub fn parse_json(text: str) -> Value fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(text)?
+    from_doc(doc.root())
+}
+
+fn json_quote(mut b: std.text.Builder, s: str) -> () {
+    let hex = "0123456789abcdef"
+    b.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == 8 {
+            b.push_str("\\b")
+        } else if c == 12 {
+            b.push_str("\\f")
+        } else if c == 10 {
+            b.push_str("\\n")
+        } else if c == 13 {
+            b.push_str("\\r")
+        } else if c == 9 {
+            b.push_str("\\t")
+        } else if c < 32 {
+            b.push_str("\\u00")
+            b.push_byte(hex.byte((c >> 4).to_u64()))
+            b.push_byte(hex.byte((c & 15).to_u64()))
+        } else {
+            b.push_byte(c)
+        }
+        i += 1
+    }
+    b.push_byte('"')
+}
+
+fn push_json_value(mut b: std.text.Builder, v: Value) -> () {
+    match v {
+        .Null => b.push_str("null"),
+        .Bool(x) => b.push_str(if x { "true" } else { "false" }),
+        .Num(n) => {
+            let t = value_to_str(.Num(n))
+            if t == "NaN" || t == "Infinity" || t == "-Infinity" {
+                b.push_str("null")
+            } else {
+                b.push_str(t)
+            }
+        }
+        .Str(s) => json_quote(mut b, s),
+        .Obj(m) => {
+            b.push_byte('{')
+            let first = true
+            for k in m.keys_view() {
+                if !first { b.push_byte(',') }
+                first = false
+                json_quote(mut b, k)
+                b.push_byte(':')
+                match m.get_view(k) {
+                    .Some(val) => push_json_value(mut b, clone_value(val)),
+                    .None => b.push_str("null"),
+                }
+            }
+            b.push_byte('}')
+        }
+        .List(xs) => {
+            b.push_byte('[')
+            let first = true
+            for x in xs {
+                if !first { b.push_byte(',') }
+                first = false
+                push_json_value(mut b, clone_value(x))
+            }
+            b.push_byte(']')
+        }
+        .Err(_) => b.push_str("null"),
+    }
+}
+
+/// Serialize a Value to compact JSON. Single-element lists stay arrays,
+/// non-finite numbers and Err values become null, object key order is preserved.
+pub fn to_json(v: Value) -> str {
+    let b = std.text.Builder.new()
+    push_json_value(mut b, v)
+    b.finish()
+}
+
+// ─────────────────────────── budgets ───────────────────────────
+
+/// Parse and evaluation budgets. `max_depth` bounds nesting depth and `fuel`
+/// bounds the total number of evaluated nodes/calls.
+@derive(Copy)
+pub struct Limits {
+    /// Maximum nesting depth; exceeding it fails `DepthExceeded`.
+    pub max_depth: u32 = 64
+    /// Evaluation/parse step budget; reaching zero fails `FuelExhausted`.
+    pub fuel: u32 = 10_000
+}
+
+fn default_limits() -> Limits {
+    Limits { max_depth: 64, fuel: 10_000 }
+}
+
+fn spend(limits: Limits, depth: u32, mut fuel: u32, at: u64) -> () fails { Error } {
+    if depth > limits.max_depth { fail err(.DepthExceeded, at, at) }
+    if fuel == 0 { fail err(.FuelExhausted, at, at) }
+    fuel -= 1
+}
+
+// ─────────────────────────── kernel-fn parser ───────────────────────────
+
+fn parse_kernel_atom(mut b: Builder, t: str, base: u64, limits: Limits, depth: u32, mut fuel: u32) -> NodeId fails { Error } {
+    spend(limits, depth, mut fuel, base)?
+    if t.len() == 0 { fail err(.BadKernelExpr, base, base) }
+    let c0 = t.byte(0)
+    if t.starts_with("fn(") {
+        let j = skip_ws(t, 3)
+        if j >= t.len() || t.byte(j) != '$' { fail err(.BadKernelExpr, base, base + t.len()) }
+        let ps = j + 1
+        if ps >= t.len() || !is_ident_start(t.byte(ps)) { fail err(.BadKernelExpr, base, base + t.len()) }
+        let pe = ps + 1
+        while pe < t.len() && is_ident(t.byte(pe)) { pe += 1 }
+        let rp = skip_ws(t, pe)
+        if rp >= t.len() || t.byte(rp) != ')' { fail err(.BadKernelExpr, base, base + t.len()) }
+        let ar = skip_ws(t, rp + 1)
+        if ar + 2 > t.len() || t.byte(ar) != '=' || t.byte(ar + 1) != '>' { fail err(.BadKernelExpr, base, base + t.len()) }
+        let bs = skip_ws(t, ar + 2)
+        let be = rtrim_ws(t, t.len())
+        if bs >= be { fail err(.BadKernelExpr, base, base + t.len()) }
+        let body = parse_kernel_atom(mut b, t[bs..be], base + bs, limits, depth + 1, mut fuel)?
+        let param = t[ps..pe].clone()
+        return b.push(Expr.Lambda { param, body })
+    }
+    if c0 == '$' {
+        if t.len() < 2 || !is_ident_start(t.byte(1)) { fail err(.BadKernelExpr, base, base + t.len()) }
+        let j: u64 = 2
+        while j < t.len() && is_ident(t.byte(j)) { j += 1 }
+        let path = Vec.new<str>()
+        path.push(t[1..j].clone())
+        while j < t.len() && t.byte(j) == '.' {
+            let seg_s = j + 1
+            if seg_s >= t.len() || !is_ident_start(t.byte(seg_s)) { fail err(.BadKernelExpr, base, base + t.len()) }
+            let seg_e = seg_s + 1
+            while seg_e < t.len() && is_ident(t.byte(seg_e)) { seg_e += 1 }
+            path.push(t[seg_s..seg_e].clone())
+            j = seg_e
+        }
+        if j == t.len() {
+            return b.push(Expr.Field { path, scope: .Record })
+        }
+        if path.len() == 1 && t.byte(j) == '(' && t.byte(t.len() - 1) == ')' {
+            let name = t[0..j].clone()
+            let inner = t[j + 1..t.len() - 1]
+            let args = split_args(mut b, inner, base + j + 1, limits, depth + 1, mut fuel)?
+            return b.push(Expr.Call { name, args, span: Span { start: base, end: base + t.len() } })
+        }
+        fail err(.BadKernelExpr, base, base + t.len())
+    }
+    if t == "true" { return b.push(Expr.Bool(true)) }
+    if t == "false" { return b.push(Expr.Bool(false)) }
+    if t == "null" { return b.push(Expr.Null) }
+    if t.len() >= 2 {
+        if (c0 == '"' || c0 == '\'') && t.byte(t.len() - 1) == c0 {
+            return b.push(Expr.Str(t[1..t.len() - 1].clone()))
+        }
+    }
+    let n = std.num.parse_f64(t) catch { std.Malformed { .. } => fail err(.BadKernelExpr, base, base + t.len()) }
+    b.push(Expr.Number(n))
+}
+
+fn push_kernel_arg(mut out: Vec<NodeId>, mut b: Builder, raw: str, raw_base: u64, limits: Limits, depth: u32, mut fuel: u32) -> () fails { Error } {
+    let lead = skip_ws(raw, 0)
+    let end = rtrim_ws(raw, raw.len())
+    if end > lead {
+        let a = raw[lead..end]
+        let id = parse_kernel_atom(mut b, a, raw_base + lead, limits, depth, mut fuel)?
+        out.push(id)
+    }
+}
+
+fn split_args(mut b: Builder, s: str, base: u64, limits: Limits, depth: u32, mut fuel: u32) -> Vec<NodeId> fails { Error } {
+    let out = Vec.new<NodeId>()
+    let pdepth: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '(' {
+            pdepth += 1
+        } else if c == ')' {
+            if pdepth > 0 { pdepth -= 1 }
+        } else if c == ',' && pdepth == 0 {
+            push_kernel_arg(mut out, mut b, s[start..i], base + start, limits, depth, mut fuel)?
+            start = i + 1
+        }
+        i += 1
+    }
+    push_kernel_arg(mut out, mut b, s[start..s.len()], base + start, limits, depth, mut fuel)?
+    out
+}
+
+// ─────────────────────────── infix parser (Pratt) ───────────────────────────
+
+@derive(Copy)
+enum InfixOp {
+    Add
+    Sub
+    Mul
+    Div
+    Cmp(CmpOp)
+    And
+    Or
+}
+
+fn infix_op_at(src: str, k: u64, dialect: Dialect) -> Option<(InfixOp, u64, u64)> {
+    if k >= src.len() { return .None }
+    let c = src.byte(k)
+    let next: u8 = if k + 1 < src.len() { src.byte(k + 1) } else { 0 }
+    if dialect is .PbCompat {
+        if c == '|' && next == '|' { return .Some((.Or, 1, 2)) }
+        if c == '&' && next == '&' { return .Some((.And, 2, 2)) }
+        if c == '=' && next == '=' { return .Some((.Cmp(.Eq), 3, 2)) }
+        if c == '!' && next == '=' { return .Some((.Cmp(.Ne), 3, 2)) }
+        if c == '<' {
+            if next == '=' { return .Some((.Cmp(.Le), 3, 2)) }
+            return .Some((.Cmp(.Lt), 3, 1))
+        }
+        if c == '>' {
+            if next == '=' { return .Some((.Cmp(.Ge), 3, 2)) }
+            return .Some((.Cmp(.Gt), 3, 1))
+        }
+        if c == '+' { return .Some((.Add, 4, 1)) }
+        if c == '-' { return .Some((.Sub, 4, 1)) }
+        if c == '*' { return .Some((.Mul, 5, 1)) }
+        if c == '/' { return .Some((.Div, 5, 1)) }
+        return .None
+    }
+    if c == '+' { return .Some((.Add, 1, 1)) }
+    if c == '-' { return .Some((.Sub, 1, 1)) }
+    if c == '*' { return .Some((.Mul, 2, 1)) }
+    if c == '/' { return .Some((.Div, 2, 1)) }
+    .None
+}
+
+fn parse_call_args(mut b: Builder, src: str, i: u64, dialect: Dialect, limits: Limits, depth: u32, mut fuel: u32) -> (Vec<NodeId>, u64) fails { Error } {
+    let args = Vec.new<NodeId>()
+    let pos0 = skip_ws(src, i)
+    if pos0 < src.len() && src.byte(pos0) == ')' {
+        return (args, pos0 + 1)
+    }
+    let pos = pos0
+    loop {
+        let (arg, after) = parse_infix(mut b, src, pos, 0, dialect, limits, depth + 1, mut fuel)?
+        args.push(arg)
+        let m = skip_ws(src, after)
+        if m >= src.len() { fail err(.ExpectedParen, m, m) }
+        let c = src.byte(m)
+        if c == ',' {
+            pos = m + 1
+        } else if c == ')' {
+            break (args, m + 1)
+        } else {
+            fail err(.ExpectedParen, m, m + 1)
+        }
+    }
+}
+
+fn parse_primary(mut b: Builder, src: str, i: u64, dialect: Dialect, limits: Limits, depth: u32, mut fuel: u32) -> (NodeId, u64) fails { Error } {
+    let k = skip_ws(src, i)
+    spend(limits, depth, mut fuel, k)?
+    if k >= src.len() { fail err(.BadPrimary, k, k) }
+    let c = src.byte(k)
+    if c == '(' {
+        let (inner, j) = parse_infix(mut b, src, k + 1, 0, dialect, limits, depth + 1, mut fuel)?
+        let m = skip_ws(src, j)
+        if m >= src.len() || src.byte(m) != ')' { fail err(.ExpectedParen, m, m) }
+        return (inner, m + 1)
+    }
+    if c == '-' {
+        let (arg, j) = parse_primary(mut b, src, k + 1, dialect, limits, depth + 1, mut fuel)?
+        let id = b.push(Expr.Neg(arg))
+        return (id, j)
+    }
+    if dialect is .PbCompat && c == '!' {
+        let (arg, j) = parse_primary(mut b, src, k + 1, dialect, limits, depth + 1, mut fuel)?
+        let id = b.push(Expr.Not(arg))
+        return (id, j)
+    }
+    if dialect is .PbCompat && (c == '"' || c == '\'') {
+        let quote = c
+        let j = k + 1
+        while j < src.len() && src.byte(j) != quote { j += 1 }
+        if j >= src.len() { fail err(.UnterminatedString, k, src.len()) }
+        let s = src[k + 1..j].clone()
+        let id = b.push(Expr.Str(s))
+        return (id, j + 1)
+    }
+    if dialect is .PbCompat && is_ident_start(c) {
+        let j = k + 1
+        while j < src.len() && is_ident(src.byte(j)) { j += 1 }
+        let word = src[k..j]
+        if word == "true" { return (b.push(Expr.Bool(true)), j) }
+        if word == "false" { return (b.push(Expr.Bool(false)), j) }
+        if word == "null" { return (b.push(Expr.Null), j) }
+        let m = skip_ws(src, j)
+        if m < src.len() && src.byte(m) == '(' {
+            let (args, end) = parse_call_args(mut b, src, m + 1, dialect, limits, depth + 1, mut fuel)?
+            let nb = std.text.Builder.new()
+            nb.push_byte('$')
+            nb.push_str(word)
+            let name = nb.finish()
+            let id = b.push(Expr.Call { name, args, span: Span { start: k, end } })
+            return (id, end)
+        }
+        fail err(.BadPrimary, k, j)
+    }
+    if is_digit(c) {
+        let j = k
+        while j < src.len() && is_digit(src.byte(j)) { j += 1 }
+        if j < src.len() && src.byte(j) == '.' && j + 1 < src.len() && is_digit(src.byte(j + 1)) {
+            j += 2
+            while j < src.len() && is_digit(src.byte(j)) { j += 1 }
+        }
+        let n = std.num.parse_f64(src[k..j]) catch { std.Malformed { .. } => fail err(.BadPrimary, k, j) }
+        let id = b.push(Expr.Number(n))
+        return (id, j)
+    }
+    if dialect is .CmsBrace && c == '{' {
+        let .Some(end) = find_byte(src, '}', k + 1) else { fail err(.UnclosedBrace, k, k + 1) }
+        let name = src[k + 1..end].trim()
+        if name.len() == 0 { fail err(.EmptyField, k, end + 1) }
+        let path = Vec.new<str>()
+        path.push(name.clone())
+        let id = b.push(Expr.Field { path, scope: .Record })
+        return (id, end + 1)
+    }
+    if dialect is .PbCompat && c == '@' {
+        let j = k + 1
+        if j >= src.len() || !is_ident_start(src.byte(j)) { fail err(.BadRef, k, j) }
+        j += 1
+        while j < src.len() && (is_ident(src.byte(j)) || src.byte(j) == '.') { j += 1 }
+        let raw = src[k + 1..j]
+        if raw.starts_with("request.") {
+            let path = split_path(raw[8..])
+            let id = b.push(Expr.Field { path, scope: .Request })
+            return (id, j)
+        }
+        let path = split_path(raw)
+        let id = b.push(Expr.Field { path, scope: .Record })
+        return (id, j)
+    }
+    fail err(.BadPrimary, k, k + 1)
+}
+
+fn parse_infix(mut b: Builder, src: str, i: u64, min_prec: u64, dialect: Dialect, limits: Limits, depth: u32, mut fuel: u32) -> (NodeId, u64) fails { Error } {
+    let (primary, after) = parse_primary(mut b, src, i, dialect, limits, depth, mut fuel)?
+    let node = primary
+    let pos = after
+    loop {
+        let k = skip_ws(src, pos)
+        if k >= src.len() { break (node, pos) }
+        let found = infix_op_at(src, k, dialect)
+        let (op, prec, width) = match found {
+            .Some(t) => t,
+            .None => break (node, pos),
+        }
+        if prec < min_prec { break (node, pos) }
+        let (rhs, rpos) = parse_infix(mut b, src, k + width, prec + 1, dialect, limits, depth + 1, mut fuel)?
+        let id = b.push(match op {
+            .Cmp(cop) => Expr.Cmp { op: cop, left: node, right: rhs },
+            .And => Expr.And { left: node, right: rhs },
+            .Or => Expr.Or { left: node, right: rhs },
+            .Add => Expr.Bin { op: .Add, left: node, right: rhs },
+            .Sub => Expr.Bin { op: .Sub, left: node, right: rhs },
+            .Mul => Expr.Bin { op: .Mul, left: node, right: rhs },
+            .Div => Expr.Bin { op: .Div, left: node, right: rhs },
+        })
+        node = id
+        pos = rpos
+    }
+}
+
+// ─────────────────────────── public parse ───────────────────────────
+
+/// Parse an expression in a dialect using default budgets. Returns an arena
+/// `Formula`; parse errors carry a kind and byte span.
+pub fn parse(expr: str, dialect: Dialect) -> Formula fails { Error } {
+    parse_with(expr, dialect, default_limits())?
+}
+
+/// Like `parse`, with explicit `Limits`; raises `DepthExceeded` or
+/// `FuelExhausted` when the expression exceeds them.
+pub fn parse_with(expr: str, dialect: Dialect, limits: Limits) -> Formula fails { Error } {
+    let fuel = limits.fuel
+    let b = Builder.new()
+    if dialect is .KernelFn {
+        let start = skip_ws(expr, 0)
+        let end = rtrim_ws(expr, expr.len())
+        let t = if end > start { expr[start..end] } else { "" }
+        let root = parse_kernel_atom(mut b, t, start, limits, 0, mut fuel)?
+        return b.finish(root)
+    }
+    if dialect is .PbCompat { assert_pb_surface(expr)? }
+    let (root, pos) = parse_infix(mut b, expr, 0, 0, dialect, limits, 0, mut fuel)?
+    let end = skip_ws(expr, pos)
+    if end < expr.len() { fail err(.TrailingTokens, end, expr.len()) }
+    b.finish(root)
+}
+
+// ─────────────────────────── JS number formatting ───────────────────────────
+
+fn zeros(count: u64) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < count {
+        b.push_byte('0')
+        i += 1
+    }
+    b.finish()
+}
+
+fn expand_sci(s: str, e: u64) -> str {
+    let mant = s[0..e]
+    let off: u64 = if mant.byte(0) == '-' { 1 } else { 0 }
+    let sign = if off == 1 { "-" } else { "" }
+    let m = mant[off..mant.len()]
+    let exp = std.num.parse_i64(s[e + 1..s.len()]) ?? 0
+    let dpos = find_byte(m, '.', 0) ?? m.len()
+    let digits_b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < m.len() {
+        let c = m.byte(i)
+        if c != '.' { digits_b.push_byte(c) }
+        i += 1
+    }
+    let digits = digits_b.finish()
+    let point = dpos.to_i64() + exp
+    let out = std.text.Builder.new()
+    out.push_str(sign)
+    if point <= 0 {
+        out.push_str("0.")
+        let z = 0 - point
+        let j: i64 = 0
+        while j < z {
+            out.push_byte('0')
+            j += 1
+        }
+        out.push_str(digits)
+    } else if point.to_u64() >= digits.len() {
+        out.push_str(digits)
+        let z = point.to_u64() - digits.len()
+        let j: u64 = 0
+        while j < z {
+            out.push_byte('0')
+            j += 1
+        }
+    } else {
+        let p = point.to_u64()
+        out.push_str(digits[0..p])
+        out.push_byte('.')
+        out.push_str(digits[p..digits.len()])
+    }
+    out.finish()
+}
+
+fn ensure_exp_sign(s: str, e: u64) -> str {
+    let next = e + 1
+    if next < s.len() {
+        let c = s.byte(next)
+        if c != '-' && c != '+' {
+            let b = std.text.Builder.new()
+            b.push_str(s[0..next])
+            b.push_byte('+')
+            b.push_str(s[next..s.len()])
+            return b.finish()
+        }
+    }
+    s.clone()
+}
+
+fn fixed_to_sci(s: str) -> str {
+    let off: u64 = if s.byte(0) == '-' { 1 } else { 0 }
+    let sign = if off == 1 { "-" } else { "" }
+    let body = s[off..s.len()]
+    let dot = find_byte(body, '.', 0) ?? body.len()
+    let digits_b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < body.len() {
+        let c = body.byte(i)
+        if c != '.' { digits_b.push_byte(c) }
+        i += 1
+    }
+    let all = digits_b.finish()
+    let lead: u64 = 0
+    while lead < all.len() && all.byte(lead) == '0' { lead += 1 }
+    if lead >= all.len() { return "0" }
+    let exp = dot.to_i64() - lead.to_i64() - 1
+    let sig = all[lead..all.len()]
+    let k = sig.len()
+    while k > 1 && sig.byte(k - 1) == '0' { k -= 1 }
+    let b = std.text.Builder.new()
+    b.push_str(sign)
+    b.push_byte(sig.byte(0))
+    if k > 1 {
+        b.push_byte('.')
+        b.push_str(sig[1..k])
+    }
+    b.push_byte('e')
+    if exp >= 0 {
+        b.push_byte('+')
+        b.push_u64(exp.to_u64())
+    } else {
+        b.push_i64(exp)
+    }
+    b.finish()
+}
+
+fn js_shape(s: str, n: f64) -> str {
+    let a = std.f64.abs(n)
+    match find_byte(s, 'e', 0) {
+        .Some(e) => {
+            if a >= 1.0e-6 && a < 1.0e21 { return expand_sci(s, e) }
+            ensure_exp_sign(s, e)
+        }
+        .None => {
+            if a >= 1.0e21 || a < 1.0e-6 { return fixed_to_sci(s) }
+            s.clone()
+        }
+    }
+}
+
+fn number_to_str(n: f64) -> str {
+    if std.f64.is_nan(n) { return "NaN" }
+    if n == std.f64.INFINITY { return "Infinity" }
+    if n == std.f64.NEG_INFINITY { return "-Infinity" }
+    if n == 0.0 { return "0" }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, n)
+    js_shape(s, n)
+}
+
+// ─────────────────────────── coercions ───────────────────────────
+
+/// JS-style string coercion used for display and string concatenation:
+/// null -> "", booleans -> "true"/"false", numbers via JS number formatting,
+/// single-element lists unwrap, other lists -> "[list]", objects -> "[object]",
+/// and `Err(e)` -> "Err(kind)".
+pub fn value_to_str(v: Value) -> str {
+    match v {
+        .Null => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => number_to_str(n),
+        .Str(s) => s.clone(),
+        .Obj(_) => "[object]",
+        .List(xs) => {
+            if xs.len() == 1 {
+                match xs.get_view(0) {
+                    .Some(x) => value_to_str(x),
+                    .None => "[list]",
+                }
+            } else {
+                "[list]"
+            }
+        }
+        .Err(e) => "Err(${error_text(e)})",
+    }
+}
+
+/// JS-style numeric coercion: null -> 0, booleans -> 0/1, trimmed numeric
+/// strings (empty -> 0; decimals, exponents and Infinity via `std.num.parse_f64`;
+/// hex strings become NaN), single-element lists unwrap, and non-coercible
+/// values become NaN.
+pub fn to_number(v: Value) -> f64 {
+    match v {
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Num(n) => n,
+        .Str(s) => {
+            let t = s.trim()
+            if t.len() == 0 {
+                0.0
+            } else {
+                std.num.parse_f64(t) catch { std.Malformed { .. } => std.f64.NAN }
+            }
+        }
+        .List(xs) => {
+            if xs.len() == 1 {
+                match xs.get_view(0) {
+                    .Some(x) => to_number(x),
+                    .None => std.f64.NAN,
+                }
+            } else {
+                std.f64.NAN
+            }
+        }
+        _ => std.f64.NAN,
+    }
+}
+
+fn is_truthy(v: Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0.0 && !std.f64.is_nan(n),
+        .Str(s) => s.len() != 0,
+        .Obj(_) => true,
+        .List(xs) => {
+            if xs.len() == 1 {
+                match xs.get_view(0) {
+                    .Some(x) => is_truthy(x),
+                    .None => true,
+                }
+            } else {
+                true
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+fn strict_eq(a: Value, b: Value) -> bool {
+    let x = unwrap_single(a)
+    let y = unwrap_single(b)
+    match (x, y) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Num(x), .Num(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn arg_val(vals: Vec<Value>, i: u64) -> Value {
+    match vals.get_view(i) {
+        .Some(v) => clone_value(v),
+        .None => .Null,
+    }
+}
+
+fn bin_arith(op: BinOp, a: Value, b: Value) -> Value {
+    match a {
+        .Err(e) => .Err(clone_error(e)),
+        _ => match b {
+            .Err(e) => .Err(clone_error(e)),
+            _ => {
+                let l = to_number(a)
+                let r = to_number(b)
+                .Num(match op {
+                    .Add => l + r,
+                    .Sub => l - r,
+                    .Mul => l * r,
+                    .Div => l / r,
+                })
+            }
+        },
+    }
+}
+
+fn str_cmp(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i += 1
+    }
+    if a.len() < b.len() {
+        -1
+    } else if a.len() > b.len() {
+        1
+    } else {
+        0
+    }
+}
+
+fn rel_bool(op: CmpOp, a: Value, b: Value) -> bool {
+    let x = unwrap_single(a)
+    let y = unwrap_single(b)
+    let order: i64 = match (x, y) {
+        (.Str(sa), .Str(sb)) => str_cmp(sa, sb),
+        _ => {
+            let l = to_number(a)
+            let r = to_number(b)
+            if l < r {
+                -1
+            } else if l > r {
+                1
+            } else if l == r {
+                0
+            } else {
+                2
+            }
+        }
+    }
+    if order == 2 { return false }
+    match op {
+        .Lt => order < 0,
+        .Le => order <= 0,
+        .Gt => order > 0,
+        .Ge => order >= 0,
+        .Eq => order == 0,
+        .Ne => order != 0,
+    }
+}
+
+fn cmp_eval(op: CmpOp, a: Value, b: Value) -> Value {
+    match a {
+        .Err(e) => .Err(clone_error(e)),
+        _ => match b {
+            .Err(e) => .Err(clone_error(e)),
+            _ => match op {
+                .Eq => .Bool(strict_eq(a, b)),
+                .Ne => .Bool(!strict_eq(a, b)),
+                _ => .Bool(rel_bool(op, a, b)),
+            },
+        },
+    }
+}
+
+fn first_err_value(vals: Vec<Value>) -> Option<Value> {
+    for v in vals {
+        match v {
+            .Err(e) => return .Some(.Err(clone_error(e))),
+            _ => (),
+        }
+    }
+    .None
+}
+
+// ─────────────────────────── builtin registry ───────────────────────────
+
+@derive(Copy)
+struct Builtin {
+    f: fn(view Vec<Value>, view Context) -> Value
+    cost: u32
+}
+
+fn builtin(f: fn(view Vec<Value>, view Context) -> Value, cost: u32) -> Builtin {
+    Builtin { f, cost }
+}
+
+/// Versioned builtin registry. `v1` holds the frozen core builtins
+/// (`$add`, `$sub`, `$mul`, `$div`, `$if`, `$gt`, `$eq`, `$round`, `$concat`);
+/// `host` holds opt-in overlays such as the list helpers. Host names can never
+/// shadow a v1 name.
+pub struct Registry {
+    v1: Map<str, Builtin>
+    host: Map<str, Builtin>
+}
+
+fn v1_add(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let s: f64 = 0.0
+    for v in vals { s += to_number(v) }
+    .Num(s)
+}
+
+fn v1_sub(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    .Num(to_number(arg_val(vals, 0)) - to_number(arg_val(vals, 1)))
+}
+
+fn v1_mul(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let p: f64 = 1.0
+    for v in vals { p *= to_number(v) }
+    .Num(p)
+}
+
+fn v1_div(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    .Num(to_number(arg_val(vals, 0)) / to_number(arg_val(vals, 1)))
+}
+
+fn v1_if(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    if is_truthy(arg_val(vals, 0)) {
+        arg_val(vals, 1)
+    } else {
+        arg_val(vals, 2)
+    }
+}
+
+fn v1_gt(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    .Bool(to_number(arg_val(vals, 0)) > to_number(arg_val(vals, 1)))
+}
+
+fn v1_eq(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    .Bool(strict_eq(arg_val(vals, 0), arg_val(vals, 1)))
+}
+
+fn v1_round(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let d = to_number(arg_val(vals, 1))
+    let factor = std.f64.pow(10.0, d)
+    let scaled = to_number(arg_val(vals, 0)) * factor
+    // JS Math.round: half toward +infinity.
+    .Num(std.f64.floor(scaled + 0.5) / factor)
+}
+
+fn v1_concat(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let b = std.text.Builder.new()
+    for v in vals {
+        b.push_str(value_to_str(v))
+    }
+    .Str(b.finish())
+}
+
+// ─────────────────────────── list extensions (host overlay) ───────────────────────────
+
+fn collect_numbers(v: Value, mut out: Vec<f64>) {
+    match v {
+        .List(xs) => {
+            for x in xs {
+                collect_numbers(x, mut out)
+            }
+        }
+        .Null => (),
+        other => out.push(to_number(other)),
+    }
+}
+
+fn ext_sum(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let nums = Vec.new<f64>()
+    collect_numbers(arg_val(vals, 0), mut nums)
+    let s: f64 = 0.0
+    for i in 0..nums.len() {
+        s += nums[i]
+    }
+    .Num(s)
+}
+
+fn ext_count(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let n: u64 = match arg_val(vals, 0) {
+        .List(xs) => xs.len(),
+        .Null => 0,
+        _ => 1,
+    }
+    .Num(n.to_f64())
+}
+
+fn ext_avg(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let nums = Vec.new<f64>()
+    collect_numbers(arg_val(vals, 0), mut nums)
+    if nums.len() == 0 { return .Num(std.f64.NAN) }
+    let s: f64 = 0.0
+    for i in 0..nums.len() {
+        s += nums[i]
+    }
+    .Num(s / nums.len().to_f64())
+}
+
+fn ext_min(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let nums = Vec.new<f64>()
+    collect_numbers(arg_val(vals, 0), mut nums)
+    if nums.len() == 0 { return .Null }
+    let m = nums[0]
+    let i: u64 = 1
+    while i < nums.len() {
+        if nums[i] < m { m = nums[i] }
+        i += 1
+    }
+    .Num(m)
+}
+
+fn ext_max(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let nums = Vec.new<f64>()
+    collect_numbers(arg_val(vals, 0), mut nums)
+    if nums.len() == 0 { return .Null }
+    let m = nums[0]
+    let i: u64 = 1
+    while i < nums.len() {
+        if nums[i] > m { m = nums[i] }
+        i += 1
+    }
+    .Num(m)
+}
+
+fn ext_at(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let idx = to_number(arg_val(vals, 1)).to_u64()
+    match arg_val(vals, 0) {
+        .List(xs) => {
+            if idx < xs.len() {
+                match xs.get_view(idx) {
+                    .Some(x) => clone_value(x),
+                    .None => .Null,
+                }
+            } else {
+                .Null
+            }
+        }
+        _ => .Null,
+    }
+}
+
+fn ext_in(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let needle = arg_val(vals, 0)
+    match arg_val(vals, 1) {
+        .List(xs) => {
+            for x in xs {
+                if strict_eq(needle, x) { return .Bool(true) }
+            }
+            .Bool(false)
+        }
+        _ => .Bool(false),
+    }
+}
+
+fn ext_pluck(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let field = match arg_val(vals, 1) {
+        .Str(s) => s,
+        _ => "",
+    }
+    let out = Vec.new<Value>()
+    match arg_val(vals, 0) {
+        .List(xs) => {
+            for x in xs {
+                out.push(lookup_path(x, field))
+            }
+        }
+        .Null => (),
+        other => out.push(lookup_path(other, field)),
+    }
+    .List(out)
+}
+
+fn ext_join(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let sep = match arg_val(vals, 1) {
+        .Str(s) => s,
+        _ => "",
+    }
+    let b = std.text.Builder.new()
+    match arg_val(vals, 0) {
+        .List(xs) => {
+            let i: u64 = 0
+            for x in xs {
+                if i > 0 { b.push_str(sep) }
+                b.push_str(value_to_str(x))
+                i += 1
+            }
+        }
+        .Null => (),
+        other => b.push_str(value_to_str(other)),
+    }
+    .Str(b.finish())
+}
+
+fn ext_map(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    if vals.len() >= 2 {
+        ext_pluck(vals, _ctx)
+    } else {
+        arg_val(vals, 0)
+    }
+}
+
+fn ext_filter(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let field = match arg_val(vals, 1) {
+        .Str(s) => s,
+        _ => "",
+    }
+    let out = Vec.new<Value>()
+    match arg_val(vals, 0) {
+        .List(xs) => {
+            for x in xs {
+                if is_truthy(lookup_path(x, field)) {
+                    out.push(clone_value(x))
+                }
+            }
+        }
+        .Null => (),
+        other => {
+            if is_truthy(lookup_path(other, field)) {
+                out.push(clone_val_arg(other))
+            }
+        }
+    }
+    .List(out)
+}
+
+fn clone_val_arg(v: Value) -> Value {
+    clone_value(v)
+}
+
+fn ext_any(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let field = match arg_val(vals, 1) {
+        .Str(s) => s,
+        _ => "",
+    }
+    match arg_val(vals, 0) {
+        .List(xs) => {
+            for x in xs {
+                if is_truthy(lookup_path(x, field)) { return .Bool(true) }
+            }
+            .Bool(false)
+        }
+        .Null => .Bool(false),
+        other => .Bool(is_truthy(lookup_path(other, field))),
+    }
+}
+
+fn ext_all(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let field = match arg_val(vals, 1) {
+        .Str(s) => s,
+        _ => "",
+    }
+    match arg_val(vals, 0) {
+        .List(xs) => {
+            for x in xs {
+                if !is_truthy(lookup_path(x, field)) { return .Bool(false) }
+            }
+            .Bool(true)
+        }
+        .Null => .Bool(true),
+        other => .Bool(is_truthy(lookup_path(other, field))),
+    }
+}
+
+/// Register list-aggregate helpers in the host overlay:
+/// $sum, $count, $avg, $min, $max, $at, $in, $pluck, $join, $map, $filter,
+/// $any, $all (the last four also take a `fn($x) => ...` lambda in kernel-fn).
+pub fn Registry.register_lists(mut r: Registry) {
+    let _ = r.register(r"$sum", ext_sum)
+    let _ = r.register(r"$count", ext_count)
+    let _ = r.register(r"$avg", ext_avg)
+    let _ = r.register(r"$min", ext_min)
+    let _ = r.register(r"$max", ext_max)
+    let _ = r.register(r"$at", ext_at)
+    let _ = r.register(r"$in", ext_in)
+    let _ = r.register(r"$pluck", ext_pluck)
+    let _ = r.register(r"$join", ext_join)
+    let _ = r.register(r"$map", ext_map)
+    let _ = r.register(r"$filter", ext_filter)
+    let _ = r.register(r"$any", ext_any)
+    let _ = r.register(r"$all", ext_all)
+}
+
+/// Create a registry containing the frozen v1 builtins. Call
+/// `register_lists` to add the optional list/lambda helpers.
+pub fn Registry.new() -> Registry {
+    let v1 = Map.new<str, Builtin>()
+    v1.insert(r"$add", builtin(v1_add, 1))
+    v1.insert(r"$sub", builtin(v1_sub, 1))
+    v1.insert(r"$mul", builtin(v1_mul, 1))
+    v1.insert(r"$div", builtin(v1_div, 1))
+    v1.insert(r"$if", builtin(v1_if, 1))
+    v1.insert(r"$gt", builtin(v1_gt, 1))
+    v1.insert(r"$eq", builtin(v1_eq, 1))
+    v1.insert(r"$round", builtin(v1_round, 1))
+    v1.insert(r"$concat", builtin(v1_concat, 1))
+    Registry { v1, host: Map.new() }
+}
+
+/// Register a host builtin with fuel cost 1. A v1 name (or an already
+/// registered host name) is refused, never shadowed: returns false and leaves
+/// the registry unchanged.
+pub fn Registry.register(mut r: Registry, name: str, f: fn(view Vec<Value>, view Context) -> Value) -> bool {
+    r.register_cost(name, f, 1)
+}
+
+/// Like `register`, with an explicit fuel cost charged on every call (default
+/// 1). Returns false when the name is already registered.
+pub fn Registry.register_cost(mut r: Registry, name: str, f: fn(view Vec<Value>, view Context) -> Value, cost: u32) -> bool {
+    if r.v1.get_view(name) is .Some(_) { return false }
+    if r.host.get_view(name) is .Some(_) { return false }
+    r.host.insert(name.clone(), Builtin { f, cost })
+    true
+}
+
+/// True when `name` is available from the v1 builtins or the host overlay.
+pub fn Registry.has(r: Registry, name: str) -> bool {
+    r.host.get_view(name) is .Some(_) || r.v1.get_view(name) is .Some(_)
+}
+
+fn lookup_builtin(reg: Registry, name: str) -> Option<Builtin> {
+    match reg.host.get_view(name) {
+        .Some(b) => return .Some(Builtin { f: b.f, cost: b.cost }),
+        .None => (),
+    }
+    match reg.v1.get_view(name) {
+        .Some(b) => .Some(Builtin { f: b.f, cost: b.cost }),
+        .None => .None,
+    }
+}
+
+// ─────────────────────────── evaluator ───────────────────────────
+
+fn unknown_function(name: str, span: Span) -> Value {
+    let nm = name.clone()
+    .Err(Error { kind: .UnknownFunction(nm), span })
+}
+
+fn is_higher_order_name(name: str) -> bool {
+    name == r"$map" || name == r"$filter" || name == r"$any" || name == r"$all"
+}
+
+fn eval_list_lambda(name: str, param: str, body: NodeId, list_v: Value, f: view Formula, ctx: Context, reg: Registry, limits: Limits, depth: u32, mut fuel: u32, mut max_depth: u32, mut deps: Set<str>) -> Value fails { Error } {
+    let is_map = name == r"$map"
+    let is_filter = name == r"$filter"
+    let is_any = name == r"$any"
+    let items = Vec.new<Value>()
+    match list_v {
+        .List(xs) => {
+            for x in xs { items.push(clone_value(x)) }
+        }
+        .Null => (),
+        other => items.push(clone_value(other)),
+    }
+    let out = Vec.new<Value>()
+    for x in items {
+        let child = ctx.with_local(param, clone_value(x))
+        let v = eval_node(f, body, child, reg, limits, depth, mut fuel, mut max_depth, mut deps)?
+        match v {
+            .Err(_) => return v,
+            _ => (),
+        }
+        if is_map {
+            out.push(v)
+        } else if is_filter {
+            if is_truthy(v) { out.push(clone_value(x)) }
+        } else if is_any {
+            if is_truthy(v) { return .Bool(true) }
+        } else {
+            if !is_truthy(v) { return .Bool(false) }
+        }
+    }
+    if is_map || is_filter {
+        .List(out)
+    } else if is_any {
+        .Bool(false)
+    } else {
+        .Bool(true)
+    }
+}
+
+fn call_builtin(f: view Formula, name: str, args: Vec<NodeId>, ctx: Context, reg: Registry, limits: Limits, depth: u32, mut fuel: u32, mut max_depth: u32, mut deps: Set<str>, call_span: Span) -> Value fails { Error } {
+    if name == r"$if" {
+        let cond: Value = match args.get_cloned(0) {
+            .Some(id) => eval_node(f, id, ctx, reg, limits, depth, mut fuel, mut max_depth, mut deps)?,
+            .None => .Null,
+        }
+        match cond {
+            .Err(e) => return .Err(clone_error(e)),
+            _ => (),
+        }
+        if is_truthy(cond) {
+            return match args.get_cloned(1) {
+                .Some(id) => eval_node(f, id, ctx, reg, limits, depth, mut fuel, mut max_depth, mut deps)?,
+                .None => .Null,
+            }
+        } else {
+            return match args.get_cloned(2) {
+                .Some(id) => eval_node(f, id, ctx, reg, limits, depth, mut fuel, mut max_depth, mut deps)?,
+                .None => .Null,
+            }
+        }
+    }
+    if name == r"$get" {
+        let idv: Value = match args.get_cloned(0) {
+            .Some(id) => eval_node(f, id, ctx, reg, limits, depth, mut fuel, mut max_depth, mut deps)?,
+            .None => .Null,
+        }
+        match idv {
+            .Err(e) => return .Err(clone_error(e)),
+            _ => (),
+        }
+        let pathv: Value = match args.get_cloned(1) {
+            .Some(id) => eval_node(f, id, ctx, reg, limits, depth, mut fuel, mut max_depth, mut deps)?,
+            .None => .Str(""),
+        }
+        match pathv {
+            .Err(e) => return .Err(clone_error(e)),
+            _ => (),
+        }
+        let path_text = match pathv {
+            .Str(s) => s.clone(),
+            _ => "",
+        }
+        let has_link_id = match link_id_text(idv) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !has_link_id {
+            match idv {
+                .Obj(_) => return lookup_path(idv, path_text),
+                _ => return .Null,
+            }
+        }
+        let id_text = match link_id_text(idv) {
+            .Some(s) => s,
+            .None => return .Null,
+        }
+        return lookup_link(ctx, id_text, path_text, mut deps)
+    }
+    if is_higher_order_name(name) {
+        let lam_opt = args.get_cloned(1)
+        let has_lam = match lam_opt {
+            .Some(id) => match f.nodes.get_view(id.raw.to_u64()) {
+                .Some(Expr.Lambda { .. }) => true,
+                _ => false,
+            },
+            .None => false,
+        }
+        if has_lam {
+            match lookup_builtin(reg, name) {
+                .Some(b) => {
+                    let cost = b.cost
+                    if fuel < cost { fail err(.FuelExhausted, 0, 0) }
+                    fuel -= cost
+                    let list_id = args.get_cloned(0) ?? NodeId { raw: 0 }
+                    let list_v = eval_node(f, list_id, ctx, reg, limits, depth, mut fuel, mut max_depth, mut deps)?
+                    match list_v {
+                        .Err(e) => return .Err(clone_error(e)),
+                        _ => (),
+                    }
+                    let lid = lam_opt ?? NodeId { raw: 0 }
+                    let p = ""
+                    let body_id = lid
+                    let param = match f.nodes.get_view(lid.raw.to_u64()) {
+                        .Some(Expr.Lambda { param, .. }) => param.clone(),
+                        _ => p,
+                    }
+                    let body_node = match f.nodes.get_view(lid.raw.to_u64()) {
+                        .Some(Expr.Lambda { body, .. }) => body,
+                        _ => body_id,
+                    }
+                    return eval_list_lambda(name, param, body_node, list_v, f, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+                }
+                .None => (),
+            }
+        }
+    }
+    let vals = Vec.new<Value>()
+    let i: u64 = 0
+    while i < args.len() {
+        let id = args.get_cloned(i) ?? NodeId { raw: 0 }
+        let v = eval_node(f, id, ctx, reg, limits, depth, mut fuel, mut max_depth, mut deps)?
+        vals.push(v)
+        i += 1
+    }
+    match first_err_value(vals) {
+        .Some(e) => return e,
+        .None => (),
+    }
+    let nm = name.clone()
+    let found = lookup_builtin(reg, name)
+    match found {
+        .Some(b) => {
+            let cost = b.cost
+            let fun = b.f
+            if fuel < cost { fail err(.FuelExhausted, 0, 0) }
+            fuel -= cost
+            return clone_value(fun(vals, ctx))
+        }
+        .None => (),
+    }
+    unknown_function(nm, call_span)
+}
+
+fn eval_node(f: view Formula, id: NodeId, ctx: Context, reg: Registry, limits: Limits, depth: u32, mut fuel: u32, mut max_depth: u32, mut deps: Set<str>) -> Value fails { Error } {
+    spend(limits, depth, mut fuel, 0)?
+    if depth > max_depth { max_depth = depth }
+    let node = match f.nodes.get_view(id.raw.to_u64()) {
+        .Some(n) => n,
+        .None => fail err(.BadPrimary, 0, 0),
+    }
+    match node {
+        .Number(n) => .Num(n),
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Str(s) => .Str(s.clone()),
+        .Field { path, scope } => {
+            let first = path.get(0) ?? ""
+            let is_local = scope is .Record && !ctx.locals.get_view(first).is_none()
+            if !is_local {
+                let key = dep_key(scope, path)
+                deps.insert(key)
+            }
+            resolve_field(ctx, path, scope)
+        }
+        .Neg(arg) => {
+            let v = eval_node(f, arg, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+            match v {
+                .Err(e) => .Err(clone_error(e)),
+                _ => .Num(0.0 - to_number(v)),
+            }
+        }
+        .Bin { op, left, right } => {
+            let lv = eval_node(f, left, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+            let rv = eval_node(f, right, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+            bin_arith(op, lv, rv)
+        }
+        .Cmp { op, left, right } => {
+            let lv = eval_node(f, left, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+            let rv = eval_node(f, right, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+            cmp_eval(op, lv, rv)
+        }
+        .And { left, right } => {
+            let lv = eval_node(f, left, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+            match lv {
+                .Err(e) => .Err(clone_error(e)),
+                _ => {
+                    if !is_truthy(lv) {
+                        .Bool(false)
+                    } else {
+                        let rv = eval_node(f, right, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+                        match rv {
+                            .Err(e) => .Err(clone_error(e)),
+                            _ => .Bool(is_truthy(rv)),
+                        }
+                    }
+                }
+            }
+        }
+        .Or { left, right } => {
+            let lv = eval_node(f, left, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+            match lv {
+                .Err(e) => .Err(clone_error(e)),
+                _ => {
+                    if is_truthy(lv) {
+                        .Bool(true)
+                    } else {
+                        let rv = eval_node(f, right, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+                        match rv {
+                            .Err(e) => .Err(clone_error(e)),
+                            _ => .Bool(is_truthy(rv)),
+                        }
+                    }
+                }
+            }
+        }
+        .Not(arg) => {
+            let v = eval_node(f, arg, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps)?
+            match v {
+                .Err(e) => .Err(clone_error(e)),
+                _ => .Bool(!is_truthy(v)),
+            }
+        }
+        .Lambda { .. } => .Err(err(.LambdaNotCallable, 0, 0)),
+        .Call { name, args, span } => {
+            let call_name = name.clone()
+            call_builtin(f, call_name, args, ctx, reg, limits, depth + 1, mut fuel, mut max_depth, mut deps, span)?
+        }
+    }
+}
+
+/// Evaluate a parsed formula with the v1 registry and default limits.
+/// Formula-level failures stay in `Value.Err`; budget errors fail with `Error`.
+pub fn evaluate(f: view Formula, ctx: Context) -> Value fails { Error } {
+    evaluate_in(f, ctx, Registry.new(), default_limits())?
+}
+
+/// Evaluate with explicit registry and limits. Parse/eval budget exhaustion
+/// fails `Error`; other failures return `Value.Err`.
+pub fn evaluate_in(f: view Formula, ctx: Context, reg: Registry, limits: Limits) -> Value fails { Error } {
+    let fuel = limits.fuel
+    let deps = Set.new<str>()
+    let max_depth: u32 = 0
+    eval_node(f, f.root, ctx, reg, limits, 0, mut fuel, mut max_depth, mut deps)?
+}
+
+/// Qualified dependency keys collected during tracked evaluation:
+/// `record.<path>`, `request.<path>` and `link:<id>.<path>`. Lambda-local
+/// fields are not recorded, and untaken lazy branches contribute no deps.
+pub struct Deps {
+    refs: Set<str>
+}
+
+/// Number of distinct dependency keys observed.
+pub fn Deps.len(d: Deps) -> u64 {
+    d.refs.len()
+}
+
+/// True when the evaluation depended on `key` (e.g. "record.price").
+pub fn Deps.has(d: Deps, key: str) -> bool {
+    d.refs.contains(key)
+}
+
+/// All observed dependency keys as an owned list (iteration order may vary).
+pub fn Deps.keys(d: Deps) -> Vec<str> {
+    let out = Vec.new<str>()
+    for k in d.refs.items_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Evaluate with the v1 registry and return `(value, deps)`.
+pub fn evaluate_tracked(f: view Formula, ctx: Context, limits: Limits) -> (Value, Deps) fails { Error } {
+    evaluate_tracked_in(f, ctx, Registry.new(), limits)?
+}
+
+/// Like `evaluate_tracked`, with an explicit registry.
+pub fn evaluate_tracked_in(f: view Formula, ctx: Context, reg: Registry, limits: Limits) -> (Value, Deps) fails { Error } {
+    let fuel = limits.fuel
+    let refs = Set.new<str>()
+    let max_depth: u32 = 0
+    let v = eval_node(f, f.root, ctx, reg, limits, 0, mut fuel, mut max_depth, mut refs)?
+    (v, Deps { refs })
+}
+
+/// Evaluation report: value, tracked deps, fuel spent, and deepest AST node reached.
+pub struct EvalReport {
+    /// Result value (may itself be `Value.Err`).
+    pub value: Value
+    /// Qualified dependencies observed during evaluation.
+    pub deps: Deps
+    /// Fuel actually spent (out of `limits.fuel`).
+    pub fuel_used: u64
+    /// Deepest AST node depth reached.
+    pub max_depth: u32
+}
+
+/// Evaluate and return a report with the value, deps, fuel spent and max depth.
+pub fn evaluate_report(f: view Formula, ctx: Context, reg: Registry, limits: Limits) -> EvalReport fails { Error } {
+    let fuel = limits.fuel
+    let refs = Set.new<str>()
+    let max_depth: u32 = 0
+    let v = eval_node(f, f.root, ctx, reg, limits, 0, mut fuel, mut max_depth, mut refs)?
+    EvalReport {
+        value: v,
+        deps: Deps { refs },
+        fuel_used: limits.fuel.to_u64() - fuel.to_u64(),
+        max_depth,
+    }
+}
+
+/// Parse and evaluate an expression with the v1 registry and default limits.
+pub fn run(expr: str, ctx: Context, dialect: Dialect) -> Value fails { Error } {
+    let ast = parse(expr, dialect)?
+    evaluate(ast, ctx)?
+}
+
+/// Parse and evaluate an expression with an explicit registry and default limits.
+pub fn run_in(expr: str, ctx: Context, dialect: Dialect, reg: Registry) -> Value fails { Error } {
+    let ast = parse(expr, dialect)?
+    evaluate_in(ast, ctx, reg, default_limits())?
+}
+
+// ─────────────────────────── static AST inspection ───────────────────────────
+
+/// One field referenced by a parsed formula.
+pub struct FieldRef {
+    /// Record or request scope.
+    pub scope: Scope
+    /// Dotted path without the scope prefix (e.g. "customer.tier").
+    pub path: str
+    /// Qualified dependency key (e.g. "record.customer.tier").
+    pub key: str
+}
+
+/// Static summary of a parsed formula: referenced fields and called functions.
+pub struct AstInfo {
+    /// Deduplicated field references (lambda-local fields excluded).
+    pub fields: Vec<FieldRef>
+    /// Deduplicated call names, including leading `$` where present.
+    pub calls: Vec<str>
+}
+
+/// Static AST walk: which fields an expression references and which functions it
+/// calls, without evaluating. Used for hydration planning, allow-listing and
+/// dependency planning (e.g. computed properties).
+pub fn inspect(f: view Formula) -> AstInfo {
+    let fields = Vec.new<FieldRef>()
+    let calls = Vec.new<str>()
+    let seen_fields = Set.new<str>()
+    let seen_calls = Set.new<str>()
+    let params = Set.new<str>()
+    for node in f.nodes {
+        match node {
+            .Lambda { param, .. } => { params.insert(param.clone()) }
+            _ => (),
+        }
+    }
+    for node in f.nodes {
+        match node {
+            .Field { path, scope } => {
+                if params.contains(first_part(path)) {
+                    // lambda-local field, not a record/request dependency
+                } else {
+                    let key = dep_key(scope, path)
+                    if !seen_fields.contains(key.clone()) {
+                        seen_fields.insert(key.clone())
+                        fields.push(FieldRef { scope, path: join_path(path), key })
+                    }
+                }
+            }
+            .Call { name, args, .. } => {
+                let _ = args
+                if !seen_calls.contains(name.clone()) {
+                    seen_calls.insert(name.clone())
+                    calls.push(name.clone())
+                }
+            }
+            _ => (),
+        }
+    }
+    AstInfo { fields, calls }
+}
+
+// ─────────────────────────── serializer ───────────────────────────
+
+fn op_char(op: BinOp) -> u8 {
+    match op {
+        .Add => '+',
+        .Sub => '-',
+        .Mul => '*',
+        .Div => '/',
+    }
+}
+
+fn cmp_text(op: CmpOp) -> str {
+    match op {
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+    }
+}
+
+fn push_serialized(mut b: std.text.Builder, f: view Formula, id: NodeId, dialect: Dialect) {
+    let node = match f.nodes.get_view(id.raw.to_u64()) {
+        .Some(n) => n,
+        .None => { b.push_str("<invalid>"); return },
+    }
+    match node {
+        .Number(n) => b.push_str(number_to_str(n)),
+        .Null => b.push_str("null"),
+        .Bool(x) => b.push_str(if x { "true" } else { "false" }),
+        .Str(s) => {
+            b.push_byte('"')
+            b.push_str(s)
+            b.push_byte('"')
+        }
+        .Field { path, scope } => {
+            if dialect is .KernelFn {
+                b.push_byte('$')
+                let pi: u64 = 0
+                for part in path {
+                    if pi > 0 { b.push_byte('.') }
+                    b.push_str(part)
+                    pi += 1
+                }
+            } else if scope is .Request {
+                b.push_str("@request.")
+                b.push_str(join_path(path))
+            } else if dialect is .CmsBrace {
+                b.push_byte('{')
+                b.push_str(first_part(path))
+                b.push_byte('}')
+            } else {
+                b.push_byte('@')
+                b.push_str(join_path(path))
+            }
+        }
+        .Neg(arg) => {
+            b.push_str("(-")
+            push_serialized(mut b, f, arg, dialect)
+            b.push_byte(')')
+        }
+        .Bin { op, left, right } => {
+            b.push_byte('(')
+            push_serialized(mut b, f, left, dialect)
+            b.push_byte(' ')
+            b.push_byte(op_char(op))
+            b.push_byte(' ')
+            push_serialized(mut b, f, right, dialect)
+            b.push_byte(')')
+        }
+        .Cmp { op, left, right } => {
+            b.push_byte('(')
+            push_serialized(mut b, f, left, dialect)
+            b.push_byte(' ')
+            b.push_str(cmp_text(op))
+            b.push_byte(' ')
+            push_serialized(mut b, f, right, dialect)
+            b.push_byte(')')
+        }
+        .And { left, right } => {
+            b.push_byte('(')
+            push_serialized(mut b, f, left, dialect)
+            b.push_str(" && ")
+            push_serialized(mut b, f, right, dialect)
+            b.push_byte(')')
+        }
+        .Or { left, right } => {
+            b.push_byte('(')
+            push_serialized(mut b, f, left, dialect)
+            b.push_str(" || ")
+            push_serialized(mut b, f, right, dialect)
+            b.push_byte(')')
+        }
+        .Not(arg) => {
+            b.push_str("(!")
+            push_serialized(mut b, f, arg, dialect)
+            b.push_byte(')')
+        }
+        .Lambda { param, body } => {
+            b.push_str("fn($")
+            b.push_str(param)
+            b.push_str(") => ")
+            push_serialized(mut b, f, body, dialect)
+        }
+        .Call { name, args, .. } => {
+            if dialect is .PbCompat && name.starts_with("$") {
+                b.push_str(name[1..])
+            } else {
+                b.push_str(name)
+            }
+            b.push_byte('(')
+            let i: u64 = 0
+            while i < args.len() {
+                if i > 0 { b.push_str(", ") }
+                push_serialized(mut b, f, args[i], dialect)
+                i += 1
+            }
+            b.push_byte(')')
+        }
+    }
+}
+
+/// Render a parsed formula back to source text in `dialect`. Kernel list
+/// lambdas and dotted fields round-trip; pb-compat comparisons and bare calls
+/// serialize in their original form.
+pub fn serialize(f: view Formula, dialect: Dialect) -> str {
+    let b = std.text.Builder.new()
+    push_serialized(mut b, f, f.root, dialect)
+    b.finish()
+}

@@ -1,0 +1,453 @@
+namespace formula
+
+// ─────────────────────────── test helpers ───────────────────────────
+
+priv fn num_of(v: Value) -> f64 {
+    match v {
+        .Num(n) => n,
+        _ => -1.0,
+    }
+}
+
+priv fn str_of(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn bool_of(v: Value) -> bool {
+    match v {
+        .Bool(b) => b,
+        _ => false,
+    }
+}
+
+priv fn sample_ctx() -> Context {
+    let ctx = Context.new()
+    ctx.set("price", .List([.Num(12.5)]))
+    ctx.set("quantity", .Num(4.0))
+    ctx.set("a", .Num(10.0))
+    ctx.set("b", .Num(3.0))
+    let customer = Map.new<str, Value>()
+    customer.insert("tier", .Str("gold"))
+    customer.insert("discount", .List([.Num(0.1)]))
+    customer.insert("name", .Str("Ada"))
+    ctx.set("customer", .Obj(customer))
+    let tags = Vec.new<Value>()
+    tags.push(.Str("a"))
+    tags.push(.Str("b"))
+    ctx.set("tags", .List(tags))
+    let auth = Map.new<str, Value>()
+    auth.insert("id", .Str("user_42"))
+    ctx.set_request("auth", .Obj(auth))
+    ctx
+}
+
+// ─────────────────────────── tests ───────────────────────────
+
+test "cms-brace arithmetic on nested context" {
+    let ctx = sample_ctx()
+    assert num_of(run("{price} * {quantity}", ctx, .CmsBrace)?) == 50.0
+    assert num_of(run("{price} + 1 - 2", ctx, .CmsBrace)?) == 11.5
+    assert num_of(run("2 + 3 * 4", ctx, .CmsBrace)?) == 14.0
+    assert num_of(run("(2 + 3) * 4", ctx, .CmsBrace)?) == 20.0
+    assert num_of(run("-{price}", ctx, .CmsBrace)?) == -12.5
+    assert num_of(run("{missing} + 7", ctx, .CmsBrace)?) == 7.0
+}
+
+test "nested walk keeps lists and unwraps at coercion" {
+    let ctx = sample_ctx()
+    let disc = run("@customer.discount", ctx, .PbCompat)?
+    assert match disc {
+        .List(xs) => match xs.get_view(0) {
+            .Some(x) => num_of(x) == 0.1,
+            .None => false,
+        },
+        _ => false,
+    }
+    assert num_of(run("@customer.discount * 10", ctx, .PbCompat)?) == 1.0
+    assert str_of(run("@customer.tier", ctx, .PbCompat)?) == "gold"
+    assert str_of(run("@request.auth.id", ctx, .PbCompat)?) == "user_42"
+    assert match run("@tags", ctx, .PbCompat)? { .List(xs) => xs.len() == 2, _ => false }
+    assert run("@price.x", ctx, .PbCompat)? is .Null
+    assert run("@customer.missing.deep", ctx, .PbCompat)? is .Null
+}
+
+test "kernel builtins and JS number formatting" {
+    let ctx = sample_ctx()
+    assert num_of(run(r"$mul($a, $b)", ctx, .KernelFn)?) == 30.0
+    assert num_of(run(r"$add($a, $b, 2)", ctx, .KernelFn)?) == 15.0
+    assert num_of(run(r"$sub($a, $b)", ctx, .KernelFn)?) == 7.0
+    assert num_of(run(r"$div($a, 4)", ctx, .KernelFn)?) == 2.5
+    assert bool_of(run(r"$gt($a, $b)", ctx, .KernelFn)?)
+    assert bool_of(run(r"$eq($a, 10)", ctx, .KernelFn)?)
+    assert !bool_of(run(r#"$eq("x", "y")"#, ctx, .KernelFn)?)
+    assert str_of(run(r#"$if($gt($a, $b), "hi", "lo")"#, ctx, .KernelFn)?) == "hi"
+    assert num_of(run(r"$round(2.5)", ctx, .KernelFn)?) == 3.0
+    assert num_of(run(r"$round(1.005, 2)", ctx, .KernelFn)?) == 1.0
+    assert str_of(run(r"$mul($price, $quantity)", ctx, .KernelFn)?) == ""
+    assert num_of(run(r"$mul($price, $quantity)", ctx, .KernelFn)?) == 50.0
+    assert str_of(run(r#"$concat("n=", $mul($price, $quantity), null, true)"#, ctx, .KernelFn)?) == "n=50true"
+}
+
+test "js number strings" {
+    assert number_to_str(2.0) == "2"
+    assert number_to_str(12.5) == "12.5"
+    assert number_to_str(0.1 + 0.2) == "0.30000000000000004"
+    assert number_to_str(1.0e15) == "1000000000000000"
+    assert number_to_str(1.0e-6) == "0.000001"
+    assert number_to_str(1.0e-7) == "1e-7"
+    assert number_to_str(1.0e21) == "1e+21"
+    assert number_to_str(-0.0) == "0"
+    assert number_to_str(std.f64.NAN) == "NaN"
+    assert number_to_str(std.f64.INFINITY) == "Infinity"
+    assert number_to_str(std.f64.NEG_INFINITY) == "-Infinity"
+}
+
+test "lazy if and failures as values" {
+    let ctx = sample_ctx()
+    // Untaken branch is never evaluated: no UnknownFunction failure.
+    assert num_of(run(r"$if(true, $a, $nope())", ctx, .KernelFn)?) == 10.0
+    assert num_of(run(r"$if(false, $nope(), $b)", ctx, .KernelFn)?) == 3.0
+    // Eager arguments propagate an Err value.
+    let r = run(r"$add(1, $nope())", ctx, .KernelFn)?
+    assert match r {
+        .Err(e) => e.kind is .UnknownFunction(n) && n == r"$nope",
+        _ => false,
+    }
+    // Arithmetic propagates Err instead of aborting.
+    let r2 = run(r"$mul($nope(), 2)", ctx, .KernelFn)?
+    assert r2 is .Err(_)
+}
+
+test "pb-compat refs and fence" {
+    let ctx = sample_ctx()
+    assert num_of(run("@price * 2", ctx, .PbCompat)?) == 25.0
+    assert bool_of(run(r#"@customer.tier == "gold""#, ctx, .PbCompat)?)
+    assert str_of(run(r#"concat(@price, "x")"#, ctx, .PbCompat)?) == "12.5x"
+    let r3 = try parse(r"$add(@price, 1)", .PbCompat)
+    assert match r3 { .Ok(_) => false, .Err(e) => e.kind is .PbKernelRefForbidden && e.span.start == 0 }
+}
+
+test "pb-compat comparisons, booleans, strings and precedence" {
+    let ctx = sample_ctx()
+    assert bool_of(run(r#"@customer.tier == "gold""#, ctx, .PbCompat)?)
+    assert bool_of(run(r#"@customer.tier != "silver""#, ctx, .PbCompat)?)
+    assert !bool_of(run(r#"@customer.tier == "bronze""#, ctx, .PbCompat)?)
+    assert bool_of(run("@price > 10 && @quantity < 5", ctx, .PbCompat)?)
+    assert !bool_of(run("@price > 10 && @quantity > 5", ctx, .PbCompat)?)
+    assert bool_of(run("@price < 10 || @quantity == 4", ctx, .PbCompat)?)
+    assert bool_of(run("!(@price > 10) == false", ctx, .PbCompat)?)
+    assert bool_of(run("@missing == null", ctx, .PbCompat)?)
+    assert !bool_of(run("@missing != null", ctx, .PbCompat)?)
+    assert bool_of(run("2 + 3 * 4 == 14", ctx, .PbCompat)?)
+    assert num_of(run("10 - 3 - 2", ctx, .PbCompat)?) == 5.0
+    assert bool_of(run("true || false", ctx, .PbCompat)?)
+    assert !bool_of(run("!true", ctx, .PbCompat)?)
+    assert !bool_of(run("false && @price > 10", ctx, .PbCompat)?)
+}
+
+test "pb-compat rich serialize round-trips" {
+    let p = parse(r#"@customer.tier == "gold" && @price > 10"#, .PbCompat)?
+    let s = serialize(p, .PbCompat)
+    assert s == r#"((@customer.tier == "gold") && (@price > 10))"#
+    let p2 = parse(s, .PbCompat)?
+    assert serialize(p2, .PbCompat) == s
+    let u = parse("!(@price > 10 || @a == 1)", .PbCompat)?
+    let us = serialize(u, .PbCompat)
+    assert serialize(parse(us, .PbCompat)?, .PbCompat) == us
+}
+
+test "pb-compat unterminated string carries span" {
+    let r = try parse("@a == \"gold", .PbCompat)
+    assert match r {
+        .Ok(_) => false,
+        .Err(e) => e.kind is .UnterminatedString && e.span.start == 6 && e.span.end == 11,
+    }
+}
+
+test "classify pb compat" {
+    assert classify_pb_compat("@amount * 2") is .CmsNumeric
+    assert classify_pb_compat(" (@a + 1) * 2 ") is .CmsNumeric
+    assert classify_pb_compat("@request.auth.id * 2") is .Rich
+    assert classify_pb_compat(r#"@role == "admin""#) is .Rich
+    assert classify_pb_compat("round(@a, 2)") is .Rich
+    assert classify_pb_compat("concat(@a, 'x')") is .Rich
+    assert classify_pb_compat(r"$mul(@a, 2)") is .Rich
+    assert classify_pb_compat("{price} * 2") is .Rich
+    assert classify_pb_compat("   ") is .Invalid
+}
+
+test "round-trip serialize" {
+    let k = parse(r"$mul($price, $quantity)", .KernelFn)?
+    assert serialize(k, .KernelFn) == r"$mul($price, $quantity)"
+    let c = parse("{price} * 2", .CmsBrace)?
+    assert serialize(c, .CmsBrace) == "({price} * 2)"
+    let p = parse("@request.auth.id * @amount", .PbCompat)?
+    assert serialize(p, .PbCompat) == "(@request.auth.id * @amount)"
+}
+
+test "spans on parse errors" {
+    let r1 = try parse("{price", .CmsBrace)
+    assert match r1 { .Ok(_) => false, .Err(e) => e.kind is .UnclosedBrace && e.span.start == 0 && e.span.end == 1 }
+    let r2 = try parse("{ }", .CmsBrace)
+    assert match r2 { .Ok(_) => false, .Err(e) => e.kind is .EmptyField && e.span.start == 0 && e.span.end == 3 }
+    let r3 = try parse("1 +", .CmsBrace)
+    assert match r3 { .Ok(_) => false, .Err(e) => e.kind is .BadPrimary && e.span.start == 3 && e.span.end == 3 }
+    let r4 = try parse("1 2", .CmsBrace)
+    assert match r4 { .Ok(_) => false, .Err(e) => e.kind is .TrailingTokens && e.span.start == 2 }
+    let r5 = try parse("{price} * (2 + ", .CmsBrace)
+    assert match r5 { .Ok(_) => false, .Err(e) => e.kind is .BadPrimary && e.span.start == 15 && e.span.end == 15 }
+}
+
+test "dependency extraction skips untaken branches" {
+    let ctx = sample_ctx()
+    let limits = Limits { max_depth: 64, fuel: 1000 }
+    let ast = parse("{price} * {quantity}", .CmsBrace)?
+    let (v, deps) = evaluate_tracked(ast, ctx, limits)?
+    assert num_of(v) == 50.0
+    assert deps.len() == 2
+    assert deps.has("record.price")
+    assert deps.has("record.quantity")
+    let ast2 = parse(r"$if(true, $a, $b)", .KernelFn)?
+    let (v2, deps2) = evaluate_tracked(ast2, ctx, limits)?
+    assert num_of(v2) == 10.0
+    assert deps2.len() == 1
+    assert deps2.has("record.a")
+    assert !deps2.has("record.b")
+}
+
+priv fn host_vat(args: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    match args.get_view(0) {
+        .Some(v) => .Num(to_number(v) * 0.2),
+        .None => Value.Null,
+    }
+}
+
+test "registry: host overlay adds, never shadows v1" {
+    let ctx = sample_ctx()
+    let reg = Registry.new()
+    assert !reg.register(r"$add", host_vat)
+    assert reg.register(r"$vat", host_vat)
+    assert reg.has(r"$vat") && reg.has(r"$add") && !reg.has(r"$nope")
+    assert num_of(run_in(r"$vat($price)", ctx, .KernelFn, reg)?) == 2.5
+    let plain = try run(r"$vat($price)", ctx, .KernelFn)
+    assert match plain {
+        .Ok(v) => v is .Err(e) && e.kind is .UnknownFunction(_),
+        .Err(_) => false,
+    }
+}
+
+test "budgets: depth and fuel" {
+    let ctx = sample_ctx()
+    let shallow = Limits { max_depth: 2, fuel: 100 }
+    let deep = parse("------1", .CmsBrace)?
+    let r1 = try evaluate_in(deep, ctx, Registry.new(), shallow)
+    assert match r1 { .Ok(_) => false, .Err(e) => e.kind is .DepthExceeded }
+    let r2 = try parse_with("------1", .CmsBrace, shallow)
+    assert match r2 { .Ok(_) => false, .Err(e) => e.kind is .DepthExceeded }
+    let parsed = parse("1 + 2 + 3", .CmsBrace)?
+    let tight = Limits { max_depth: 64, fuel: 2 }
+    let r3 = try evaluate_in(parsed, ctx, Registry.new(), tight)
+    assert match r3 { .Ok(_) => false, .Err(e) => e.kind is .FuelExhausted }
+    let r4 = try parse_with("1 + 2 + 3", .CmsBrace, tight)
+    assert match r4 { .Ok(_) => false, .Err(e) => e.kind is .FuelExhausted }
+}
+
+test "list extensions with single-element unwrap at coercion" {
+    let ctx = sample_ctx()
+    let items = Vec.new<Value>()
+    let it1 = Map.new<str, Value>()
+    it1.insert("amount", .Num(5.0))
+    items.push(.Obj(it1))
+    let it2 = Map.new<str, Value>()
+    it2.insert("amount", .List([.Num(7.5)]))
+    items.push(.Obj(it2))
+    ctx.set("lineItems", .List(items))
+    ctx.set("oneItem", .List([.Num(2.0)]))
+    let tags = Vec.new<Value>()
+    tags.push(.Str("a"))
+    tags.push(.Str("b"))
+    ctx.set("tags", .List(tags))
+    let reg = Registry.new()
+    reg.register_lists()
+    assert num_of(run_in(r#"$sum($pluck($lineItems, "amount"))"#, ctx, .KernelFn, reg)?) == 12.5
+    assert num_of(run_in(r#"$avg($pluck($lineItems, "amount"))"#, ctx, .KernelFn, reg)?) == 6.25
+    assert num_of(run_in(r#"$min($pluck($lineItems, "amount"))"#, ctx, .KernelFn, reg)?) == 5.0
+    assert num_of(run_in(r#"$max($pluck($lineItems, "amount"))"#, ctx, .KernelFn, reg)?) == 7.5
+    assert num_of(run_in(r"$count($lineItems)", ctx, .KernelFn, reg)?) == 2.0
+    assert num_of(run_in(r"$sum($oneItem)", ctx, .KernelFn, reg)?) == 2.0
+    assert str_of(run_in(r"$at($tags, 1)", ctx, .KernelFn, reg)?) == "b"
+    assert run_in(r"$at($tags, 5)", ctx, .KernelFn, reg)? is .Null
+    assert bool_of(run_in(r#"$in("b", $tags)"#, ctx, .KernelFn, reg)?)
+    assert !bool_of(run_in(r#"$in("z", $tags)"#, ctx, .KernelFn, reg)?)
+    assert str_of(run_in(r#"$join($tags, "-")"#, ctx, .KernelFn, reg)?) == "a-b"
+    // single-element list stays a list for aggregates, unwraps for coercion/display
+    assert num_of(run("@oneItem + 1", ctx, .PbCompat)?) == 3.0
+    assert str_of(run(r#"$concat($oneItem, "!")"#, ctx, .KernelFn)?) == "2!"
+    assert bool_of(run(r"$eq($oneItem, 2)", ctx, .KernelFn)?)
+}
+
+test "link lookup records qualified link dependencies" {
+    let ctx = sample_ctx()
+    ctx.set("customerId", .Str("c_42"))
+    let cust = Map.new<str, Value>()
+    cust.insert("tier", .Str("gold"))
+    let addr = Map.new<str, Value>()
+    addr.insert("city", .Str("Paris"))
+    cust.insert("address", .Obj(addr))
+    ctx.set_link("c_42", .Obj(cust))
+    let limits = Limits { max_depth: 64, fuel: 1000 }
+    let ast = parse(r#"$concat($get($customerId, "tier"), " / ", $get($customerId, "address.city"))"#, .KernelFn)?
+    let (v, deps) = evaluate_tracked(ast, ctx, limits)?
+    assert str_of(v) == "gold / Paris"
+    assert deps.has("link:c_42.tier")
+    assert deps.has("link:c_42.address.city")
+    let whole = run(r"$get($customerId)", ctx, .KernelFn)?
+    assert match whole { .Obj(_) => true, _ => false }
+    assert run(r#"$get("nope", "tier")"#, ctx, .KernelFn)? is .Null
+    assert run(r#"$get(42, "tier")"#, ctx, .KernelFn)? is .Null
+    ctx.set_link("42", .Str("numeric id"))
+    assert str_of(run(r#"$get(42)"#, ctx, .KernelFn)?) == "numeric id"
+}
+
+priv fn slow_builtin(vals: view Vec<Value>, _ctx: view Context) -> Value from {} {
+    let _ = vals
+    .Num(1.0)
+}
+
+test "kernel errors carry exact byte spans" {
+    let r = try parse(r"$mul($price, 1 + 2)", .KernelFn)
+    assert match r {
+        .Ok(_) => false,
+        .Err(e) => e.kind is .BadKernelExpr && e.span.start == 13 && e.span.end == 18,
+    }
+}
+
+test "builtin cost is charged from fuel" {
+    let ctx = sample_ctx()
+    let reg = Registry.new()
+    assert reg.register_cost(r"$slow", slow_builtin, 5)
+    let ast = parse(r"$slow(1)", .KernelFn)?
+    let ok_limits = Limits { max_depth: 64, fuel: 10 }
+    assert num_of(evaluate_in(ast, ctx, reg, ok_limits)?) == 1.0
+    let tight = Limits { max_depth: 64, fuel: 4 }
+    let r = try evaluate_in(ast, ctx, reg, tight)
+    assert match r {
+        .Ok(_) => false,
+        .Err(e) => e.kind is .FuelExhausted,
+    }
+}
+
+test "evaluation report carries value, deps, fuel and depth" {
+    let ctx = sample_ctx()
+    let ast = parse("2 + 3 * 4", .CmsBrace)?
+    let limits = Limits { max_depth: 64, fuel: 100 }
+    let rep = evaluate_report(ast, ctx, Registry.new(), limits)?
+    assert num_of(rep.value) == 14.0
+    assert rep.deps.len() == 0
+    assert rep.fuel_used == 5 && rep.max_depth == 2
+}
+
+test "runtime errors carry call spans" {
+    let ctx = sample_ctx()
+    let r = run(r"$add(1, $nope())", ctx, .KernelFn)?
+    assert match r {
+        .Err(e) => e.kind is .UnknownFunction(n) && n == r"$nope" && e.span.start == 8 && e.span.end == 15,
+        _ => false,
+    }
+}
+
+test "string comparisons order lexicographically" {
+    let ctx = sample_ctx()
+    assert bool_of(run(r#""a" < "b""#, ctx, .PbCompat)?)
+    assert !bool_of(run(r#""b" <= "a""#, ctx, .PbCompat)?)
+    assert bool_of(run(r#""abc" >= "abb""#, ctx, .PbCompat)?)
+    assert bool_of(run(r#"@customer.tier > "apple""#, ctx, .PbCompat)?)
+    assert !bool_of(run(r#"@price < "5""#, ctx, .PbCompat)?)
+}
+
+test "pb-compat bare function calls" {
+    let ctx = sample_ctx()
+    assert num_of(run("round(@price * 1.07, 1)", ctx, .PbCompat)?) == 13.4
+    assert str_of(run(r#"concat(@customer.tier, "-", @quantity)"#, ctx, .PbCompat)?) == "gold-4"
+    let p = parse(r#"concat(@customer.tier, "!")"#, .PbCompat)?
+    assert serialize(p, .PbCompat) == r#"concat(@customer.tier, "!")"#
+    let s = serialize(p, .PbCompat)
+    let p2 = parse(s, .PbCompat)?
+    assert serialize(p2, .PbCompat) == s
+    let r = try parse("round(@price, 1", .PbCompat)
+    assert match r { .Ok(_) => false, .Err(e) => e.kind is .ExpectedParen }
+}
+
+test "kernel dotted paths and inline object get" {
+    let ctx = sample_ctx()
+    assert str_of(run(r"$customer.tier", ctx, .KernelFn)?) == "gold"
+    assert to_number(run(r"$customer.discount", ctx, .KernelFn)?) == 0.1
+    assert str_of(run(r#"$get($customer, "tier")"#, ctx, .KernelFn)?) == "gold"
+    assert to_number(run(r#"$get($customer, "discount")"#, ctx, .KernelFn)?) == 0.1
+    let ast = parse(r"$customer.discount", .KernelFn)?
+    assert serialize(ast, .KernelFn) == r"$customer.discount"
+    let info = inspect(ast)
+    assert info.fields.len() == 1 && info.fields[0].key == "record.customer.discount"
+}
+
+test "kernel list lambdas map filter any all" {
+    let ctx = sample_ctx()
+    let items = Vec.new<Value>()
+    let w = Map.new<str, Value>()
+    w.insert("name", .Str("Widget"))
+    w.insert("amount", .Num(5.0))
+    w.insert("active", .Bool(true))
+    let wt = Vec.new<Value>()
+    wt.push(.Str("t1"))
+    wt.push(.Str("t2"))
+    w.insert("tags", .List(wt))
+    items.push(.Obj(w))
+    let g = Map.new<str, Value>()
+    g.insert("name", .Str("Gadget"))
+    g.insert("amount", .Num(7.5))
+    g.insert("active", .Bool(false))
+    let gt = Vec.new<Value>()
+    gt.push(.Str("t3"))
+    g.insert("tags", .List(gt))
+    items.push(.Obj(g))
+    ctx.set("items", .List(items))
+    let reg = Registry.new()
+    reg.register_lists()
+
+    assert num_of(run_in(r"$sum($map($items, fn($x) => $x.amount))", ctx, .KernelFn, reg)?) == 12.5
+    assert num_of(run_in(r"$count($filter($items, fn($x) => $x.active))", ctx, .KernelFn, reg)?) == 1.0
+    assert bool_of(run_in(r"$any($items, fn($x) => $x.active)", ctx, .KernelFn, reg)?)
+    assert !bool_of(run_in(r"$all($items, fn($x) => $x.active)", ctx, .KernelFn, reg)?)
+    assert bool_of(run_in(r"$all($items, fn($x) => $gt($x.amount, 1))", ctx, .KernelFn, reg)?)
+    assert !bool_of(run_in(r"$any($items, fn($x) => $gt($x.amount, 100))", ctx, .KernelFn, reg)?)
+    // field-string forms still work
+    assert num_of(run_in(r#"$sum($map($items, "amount"))"#, ctx, .KernelFn, reg)?) == 12.5
+    assert num_of(run_in(r#"$count($filter($items, "active"))"#, ctx, .KernelFn, reg)?) == 1.0
+    // nested lambdas keep both locals
+    assert num_of(run_in(r"$sum($map($items, fn($x) => $count($map($x.tags, fn($t) => $t))))", ctx, .KernelFn, reg)?) == 3.0
+
+    // static inspection skips lambda-local fields and still counts the call
+    let ast = parse(r"$filter($items, fn($x) => $x.active)", .KernelFn)?
+    let info = inspect(ast)
+    assert info.fields.len() == 1 && info.fields[0].key == "record.items"
+    assert info.calls.len() == 1 && info.calls[0] == r"$filter"
+
+    // dependency tracking records only the list field, not the lambda-local path
+    let (val, deps) = evaluate_tracked_in(ast, ctx, reg, Limits { max_depth: 64, fuel: 1000 })?
+    assert match val { .List(xs) => xs.len() == 1, _ => false }
+    assert deps.len() == 1 && deps.has("record.items")
+
+    // serialization round-trips lambdas
+    let txt = serialize(ast, .KernelFn)
+    assert txt == r"$filter($items, fn($x) => $x.active)"
+    let ast2 = parse(txt, .KernelFn)?
+    assert serialize(ast2, .KernelFn) == txt
+
+    // a bare lambda is not a value
+    let bare = parse(r"fn($x) => $x", .KernelFn)?
+    let r = evaluate(bare, ctx)?
+    assert match r { .Err(e) => e.kind is .LambdaNotCallable, _ => false }
+}

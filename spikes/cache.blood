@@ -1,0 +1,81 @@
+/// Cross-process cache workbench for computed sheets.
+/// Process A evaluates and snapshots (text); process B restores with
+/// Sheet.new_cached and reuses every unchanged property; process C changes a
+/// source field and only affected properties recompute.
+///   blood run cache.main
+namespace cache
+
+fn ctx() -> formula.Context {
+    let ctx = formula.Context.new()
+    ctx.set("price", .Num(12.5))
+    ctx.set("quantity", .Num(2.0))
+    ctx.set("item", .Str("Widget"))
+    let customer = Map.new<str, formula.Value>()
+    customer.insert("discount", .List([.Num(0.1)]))
+    ctx.set("customer", .Obj(customer))
+    let items = Vec.new<formula.Value>()
+    let it1 = Map.new<str, formula.Value>()
+    it1.insert("amount", .Num(5.0))
+    items.push(.Obj(it1))
+    let it2 = Map.new<str, formula.Value>()
+    it2.insert("amount", .Num(7.5))
+    items.push(.Obj(it2))
+    ctx.set("lineItems", .List(items))
+    ctx.set("customerId", .Str("c_42"))
+    let linked = Map.new<str, formula.Value>()
+    linked.insert("tier", .Str("gold"))
+    ctx.set_link("c_42", .Obj(linked))
+    ctx
+}
+
+fn rules() -> Vec<computed.Rule> {
+    let rules = Vec.new<computed.Rule>()
+    rules.push(computed.Rule { property: "lineTotal", dialect: .CmsBrace, expr: "{price} * {quantity}" })
+    rules.push(computed.Rule { property: "discount", dialect: .PbCompat, expr: "@customer.discount * @lineTotal" })
+    rules.push(computed.Rule { property: "total", dialect: .KernelFn, expr: r"$sub($lineTotal, $discount)" })
+    rules.push(computed.Rule { property: "label", dialect: .KernelFn, expr: r#"$concat($item, " x ", $quantity, " = ", $total)"# })
+    rules.push(computed.Rule { property: "extras", dialect: .KernelFn, expr: r#"$sum($pluck($lineItems, "amount"))"# })
+    rules.push(computed.Rule { property: "tier", dialect: .KernelFn, expr: r#"$get($customerId, "tier")"# })
+    rules
+}
+
+fn join_list(xs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    for x in xs {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(x)
+        i += 1
+    }
+    b.finish()
+}
+
+fn print_sheet(s: computed.Sheet) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for name in s.names() {
+        std.sys.Stdio.write_out("  ${name} = ${s.text_of(name)}   [${s.status_of(name)}]\n")?
+    }
+}
+
+/// Workbench: snapshot in process A, full-cache restore in B, partial
+/// recompute after a field edit in C.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, computed.EngineError } {
+    std.sys.Stdio.write_out("cross-process cache workbench\n")?
+
+    std.sys.Stdio.write_out("\nprocess A · evaluate + snapshot\n")?
+    let a = computed.Sheet.new(move ctx(), rules())?
+    print_sheet(a)?
+    let snap = a.snapshot()
+    std.sys.Stdio.write_out("  snapshot: ${snap.len()} bytes\n")?
+
+    std.sys.Stdio.write_out("\nprocess B · restore from snapshot (same record)\n")?
+    let b = computed.Sheet.new_cached(move ctx(), rules(), snap)?
+    print_sheet(b)?
+    std.sys.Stdio.write_out("  recomputed: [${join_list(b.last_recomputed())}]\n")?
+
+    std.sys.Stdio.write_out("\nprocess C · restore with quantity := 3\n")?
+    let changed = ctx()
+    changed.set("quantity", .Num(3.0))
+    let c = computed.Sheet.new_cached(move changed, rules(), snap)?
+    print_sheet(c)?
+    std.sys.Stdio.write_out("  recomputed: [${join_list(c.last_recomputed())}]\n")?
+}

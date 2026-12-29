@@ -1,0 +1,5 @@
+/// Workspace for the formula library, its demo and the product spikes.
+Workspace {
+    members: ["lib", "demo", "spikes"]
+    toolchain: "0.0.25"
+}

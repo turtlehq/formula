@@ -1,0 +1,129 @@
+/// Runnable tour of formula-core v1 in Blood.
+///   blood run
+namespace demo
+
+fn show(v: formula.Value) -> str {
+    formula.value_to_str(v)
+}
+
+fn eval_text(expr: str, ctx: formula.Context, d: formula.Dialect) -> str {
+    match try formula.run(expr, ctx, d) {
+        .Ok(v) => show(v),
+        .Err(e) => "parse error: ${formula.error_text(e)}",
+    }
+}
+
+fn row(expr: str, out: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  ${expr}  =>  ${out}\n")?
+}
+
+fn sample_ctx() -> formula.Context {
+    let ctx = formula.Context.new()
+    ctx.set("price", .List([.Num(12.5)]))
+    ctx.set("quantity", .Num(4.0))
+    ctx.set("label", .Str("widget"))
+    let customer = Map.new<str, formula.Value>()
+    customer.insert("tier", .Str("gold"))
+    customer.insert("discount", .List([.Num(0.1)]))
+    ctx.set("customer", .Obj(customer))
+    let auth = Map.new<str, formula.Value>()
+    auth.insert("id", .Str("user_42"))
+    ctx.set_request("auth", .Obj(auth))
+    let items = Vec.new<formula.Value>()
+    let w = Map.new<str, formula.Value>()
+    w.insert("name", .Str("Widget"))
+    w.insert("amount", .Num(5.0))
+    w.insert("active", .Bool(true))
+    items.push(.Obj(w))
+    let g = Map.new<str, formula.Value>()
+    g.insert("name", .Str("Gadget"))
+    g.insert("amount", .Num(7.5))
+    g.insert("active", .Bool(false))
+    items.push(.Obj(g))
+    ctx.set("items", .List(items))
+    ctx
+}
+
+fn vat(args: view Vec<formula.Value>, _ctx: view formula.Context) -> formula.Value from {} {
+    match args.get_view(0) {
+        .Some(v) => .Num(formula.to_number(v) * 0.2),
+        .None => formula.Value.Null,
+    }
+}
+
+/// Run the dialect tour: cms-brace, kernel-fn (with lambdas), pb-compat,
+/// classification, deps, registry, budgets and serialize.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, formula.Error } {
+    let ctx = sample_ctx()
+
+    std.sys.Stdio.write_out("cms-brace  {field} arithmetic on nested context\n")?
+    row("{price} * {quantity}", eval_text("{price} * {quantity}", ctx, .CmsBrace))?
+    row("{price} + 1 - 2", eval_text("{price} + 1 - 2", ctx, .CmsBrace))?
+    row("2 + 3 * 4", eval_text("2 + 3 * 4", ctx, .CmsBrace))?
+    row("(2 + 3) * 4", eval_text("(2 + 3) * 4", ctx, .CmsBrace))?
+    row("{missing} + 7", eval_text("{missing} + 7", ctx, .CmsBrace))?
+
+    std.sys.Stdio.write_out("\nkernel-fn  $$fn(...) + $$field\n")?
+    row(r"$mul($price, $quantity)", eval_text(r"$mul($price, $quantity)", ctx, .KernelFn))?
+    row(r"$round($mul($price, 1.07), 1)", eval_text(r"$round($mul($price, 1.07), 1)", ctx, .KernelFn))?
+    row(r#"$concat($label, ": ", $quantity, " pcs")"#, eval_text(r#"$concat($label, ": ", $quantity, " pcs")"#, ctx, .KernelFn))?
+    row(r#"$concat("total=", $mul($price, $quantity))"#, eval_text(r#"$concat("total=", $mul($price, $quantity))"#, ctx, .KernelFn))?
+    row(r"$if($gt($price, 10), 1, 0)", eval_text(r"$if($gt($price, 10), 1, 0)", ctx, .KernelFn))?
+    row(r"$customer.tier", eval_text(r"$customer.tier", ctx, .KernelFn))?
+    row(r#"$get($customer, "tier")"#, eval_text(r#"$get($customer, "tier")"#, ctx, .KernelFn))?
+    let list_reg = formula.Registry.new()
+    list_reg.register_lists()
+    row(r"$sum($map($items, fn($x) => $x.amount))", show(formula.run_in(r"$sum($map($items, fn($x) => $x.amount))", ctx, .KernelFn, list_reg)?))?
+    row(r"$count($filter($items, fn($x) => $x.active))", show(formula.run_in(r"$count($filter($items, fn($x) => $x.active))", ctx, .KernelFn, list_reg)?))?
+    row(r"$any($items, fn($x) => $x.active)", show(formula.run_in(r"$any($items, fn($x) => $x.active)", ctx, .KernelFn, list_reg)?))?
+    row(r"$all($items, fn($x) => $x.active)", show(formula.run_in(r"$all($items, fn($x) => $x.active)", ctx, .KernelFn, list_reg)?))?
+
+    std.sys.Stdio.write_out("\nlazy $$if and failures as values\n")?
+    row(r"$if(true, 10, $nope())", eval_text(r"$if(true, 10, $nope())", ctx, .KernelFn))?
+    row(r"$add(1, $nope())", eval_text(r"$add(1, $nope())", ctx, .KernelFn))?
+
+    std.sys.Stdio.write_out("\npb-compat  nested @field / @request.*\n")?
+    row("@price * 2", eval_text("@price * 2", ctx, .PbCompat))?
+    row("@customer.tier", eval_text("@customer.tier", ctx, .PbCompat))?
+    row("@customer.discount", eval_text("@customer.discount", ctx, .PbCompat))?
+    row("@request.auth.id", eval_text("@request.auth.id", ctx, .PbCompat))?
+    row(r#"@price + "x"  (fenced)"#, eval_text(r#"@price + "x""#, ctx, .PbCompat))?
+    row("@price * }  (bad parse)", eval_text("@price * }", ctx, .PbCompat))?
+
+    std.sys.Stdio.write_out("\npb-compat classification\n")?
+    std.sys.Stdio.write_out("  @price * 2  =>  ${formula.FormulaClass.name(formula.classify_pb_compat("@price * 2"))}\n")?
+    std.sys.Stdio.write_out("  @customer.tier == \"gold\"  =>  ${formula.FormulaClass.name(formula.classify_pb_compat(r#"@customer.tier == "gold""#))}\n")?
+    std.sys.Stdio.write_out("  {price} * 2  =>  ${formula.FormulaClass.name(formula.classify_pb_compat("{price} * 2"))}\n")?
+
+    std.sys.Stdio.write_out("\nround-trip serialize\n")?
+    let ast = formula.parse("{price} * 2", .CmsBrace)?
+    std.sys.Stdio.write_out("  {price} * 2  =>  ${formula.serialize(ast, .CmsBrace)}\n")?
+
+    std.sys.Stdio.write_out("\ndependency extraction (lazy $$if skips untaken branches)\n")?
+    let tracked = formula.parse("@customer.discount + @price", .PbCompat)?
+    let (_, deps) = formula.evaluate_tracked(tracked, ctx, formula.Limits { max_depth: 64, fuel: 1000 })?
+    let kb = std.text.Builder.new()
+    let ki: u64 = 0
+    for k in formula.Deps.keys(deps) {
+        if ki > 0 { kb.push_str(", ") }
+        kb.push_str(k)
+        ki += 1
+    }
+    std.sys.Stdio.write_out("  deps (${formula.Deps.len(deps)}) = [${kb.finish()}]  (has record.price: ${formula.Deps.has(deps, "record.price")})\n")?
+
+    std.sys.Stdio.write_out("\nversioned registry (host overlay)\n")?
+    let reg = formula.Registry.new()
+    let added = reg.register(r"$vat", vat)
+    let shadowed = reg.register(r"$add", vat)
+    std.sys.Stdio.write_out("  register $$vat: ${added} · shadow $$add refused: ${!shadowed} · has $$vat: ${reg.has(r"$vat")}\n")?
+    let vat_out = formula.run_in(r"$vat($price)", ctx, .KernelFn, reg)?
+    std.sys.Stdio.write_out("  $$vat($$price) => ${show(vat_out)}\n")?
+
+    std.sys.Stdio.write_out("\nbudgets\n")?
+    let deep = formula.parse("------1", .CmsBrace)?
+    let guard = try formula.evaluate_in(deep, ctx, formula.Registry.new(), formula.Limits { max_depth: 3, fuel: 100 })
+    match guard {
+        .Ok(v) => row("------1 (max_depth 3)", show(v))?,
+        .Err(e) => row("------1 (max_depth 3)", "rejected: ${formula.error_kind_name(e.kind)}")?,
+    }
+}

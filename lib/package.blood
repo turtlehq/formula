@@ -1,0 +1,7 @@
+/// formula: formula-core v1 (Blood profile) — parser, evaluator,
+/// serializer, dependency tracking and safe, budgeted evaluation.
+Package {
+    name: "formula"
+    version: "0.1.0"
+    caps: []
+}

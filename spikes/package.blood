@@ -1,0 +1,7 @@
+/// Product spikes built on formula: computed sheets, JSON-LD links,
+/// cross-process cache and the safe formula sandbox.
+Package {
+    name: "formula.spikes"
+    caps: [.Stdio]
+    deps: [Dep { name: "formula" }]
+}

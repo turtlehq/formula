@@ -1,0 +1,339 @@
+/// Product B spike: safe formula sandbox for generated or user-authored
+/// expressions. Parse-only evaluation, static field/function allow-listing,
+/// budgets, per-cell Value.Err, and a Report with value + deps + inspected
+/// fields/calls.   blood run sandbox.main
+namespace sandbox
+
+/// Why a sandboxed expression was rejected.
+pub enum SandboxError {
+    Formula(formula.Error)
+    FieldNotAllowed(str)
+    FunctionNotAllowed(str)
+}
+
+/// Human-readable text for a sandbox rejection.
+pub fn SandboxError.text(e: SandboxError) -> str {
+    match e {
+        .Formula(err) => "formula error: ${formula.error_text(err)}",
+        .FieldNotAllowed(key) => "field not allowed: ${key}",
+        .FunctionNotAllowed(name) => "function not allowed: ${name}",
+    }
+}
+
+/// What a sandboxed expression may touch.
+pub struct Policy {
+    allowed_fields: Vec<str>
+    allow_links: bool
+}
+
+/// Create an empty policy that allows no fields and disallows `$get`.
+pub fn Policy.new() -> Policy {
+    Policy { allowed_fields: Vec.new(), allow_links: false }
+}
+
+/// Allow one fully-qualified dependency key, e.g. "record.price".
+pub fn Policy.allow(mut p: Policy, key: str) {
+    p.allowed_fields.push(key.clone())
+}
+
+/// Allow a top-level record field, e.g. "price" -> "record.price".
+pub fn Policy.allow_record(mut p: Policy, name: str) {
+    p.allowed_fields.push("record.${name}")
+}
+
+/// Allow a request field, e.g. "auth.id" -> "request.auth.id".
+pub fn Policy.allow_request(mut p: Policy, name: str) {
+    p.allowed_fields.push("request.${name}")
+}
+
+/// Allow the core link accessor $get.
+pub fn Policy.with_links(mut p: Policy) {
+    p.allow_links = true
+}
+
+fn policy_allows(p: Policy, key: str) -> bool {
+    for allowed in p.allowed_fields {
+        if allowed == key { return true }
+    }
+    false
+}
+
+/// Result of an accepted sandboxed evaluation.
+pub struct Report {
+    /// Result value (may be `Value.Err`; failures stay in-band).
+    pub value: formula.Value
+    /// Runtime dependencies observed.
+    pub deps: formula.Deps
+    /// Static field keys inspected from the formula.
+    pub fields: Vec<str>
+    /// Static call names inspected from the formula.
+    pub calls: Vec<str>
+    /// Fuel spent during evaluation.
+    pub fuel_used: u64
+    /// Deepest AST depth reached.
+    pub max_depth: u32
+}
+
+/// Static check: every referenced field is allowed and every call is either
+/// registered in `reg`, `$if`, or `$get` (only with policy.with_links()).
+/// Then evaluate with budgets and tracked deps.
+pub fn run(expr: str, ctx: formula.Context, dialect: formula.Dialect, policy: Policy, reg: formula.Registry, limits: formula.Limits) -> Report fails { SandboxError } {
+    let ast = match try formula.parse_with(expr, dialect, limits) {
+        .Ok(f) => f,
+        .Err(e) => fail SandboxError.Formula(e),
+    }
+    let info = formula.inspect(ast)
+    let fields = Vec.new<str>()
+    for fr in info.fields {
+        let key = fr.key.clone()
+        if !policy_allows(policy, key) {
+            fail SandboxError.FieldNotAllowed(key)
+        }
+        fields.push(key)
+    }
+    let calls = Vec.new<str>()
+    for name in info.calls {
+        let nm = name.clone()
+        if nm == r"$get" {
+            if !policy.allow_links {
+                fail SandboxError.FunctionNotAllowed(nm)
+            }
+        } else if nm != r"$if" && !reg.has(nm) {
+            fail SandboxError.FunctionNotAllowed(nm)
+        }
+        calls.push(nm)
+    }
+    // Defense in depth: evaluate against a context that contains only the
+    // allowed top-level fields (and links only when policy allows them).
+    let safe_ctx = ctx.project(policy.allowed_fields, policy.allow_links)
+    let res = try formula.evaluate_report(ast, safe_ctx, reg, limits)
+    match res {
+        .Ok(er) => Report {
+            value: er.value,
+            deps: er.deps,
+            fields,
+            calls,
+            fuel_used: er.fuel_used,
+            max_depth: er.max_depth,
+        },
+        .Err(e) => fail SandboxError.Formula(e),
+    }
+}
+
+// ─────────────────────────── workbench ───────────────────────────
+
+fn join_list(xs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    for x in xs {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(x)
+        i += 1
+    }
+    b.finish()
+}
+
+fn show_ok(label: str, r: Report, expected: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let val = formula.value_to_str(r.value)
+    let same = if val == expected { "ok" } else { "MISMATCH (wanted ${expected})" }
+    let fs = join_list(r.fields)
+    let cs = join_list(r.calls)
+    std.sys.Stdio.write_out("  ${label}\n    => ${val}  [${same}]  fuel=${r.fuel_used} depth=${r.max_depth}  deps=[${join_list(formula.Deps.keys(r.deps))}]\n    fields=[${fs}] calls=[${cs}]\n")?
+}
+
+fn show_err(label: str, e: SandboxError) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  ${label}\n    => rejected: ${SandboxError.text(e)}\n")?
+}
+
+fn ctx() -> formula.Context {
+    let c = formula.Context.new()
+    c.set("price", .List([.Num(12.5)]))
+    c.set("quantity", .Num(2.0))
+    c.set("secret", .Str("do-not-read"))
+    c.set("customer", .Obj(Map.new()))
+    let items = Vec.new<formula.Value>()
+    let it1 = Map.new<str, formula.Value>()
+    it1.insert("amount", .Num(5.0))
+    items.push(.Obj(it1))
+    let it2 = Map.new<str, formula.Value>()
+    it2.insert("amount", .Num(7.5))
+    items.push(.Obj(it2))
+    c.set("lineItems", .List(items))
+    c.set_link("c_42", .Str("c_42"))
+    c
+}
+
+/// Workbench: show allowed vs rejected expressions and report details.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let c = ctx()
+    let limits = formula.Limits { max_depth: 64, fuel: 1000 }
+    let reg = formula.Registry.new()
+    reg.register_lists()
+    let policy = Policy.new()
+    policy.allow_record("price")
+    policy.allow_record("quantity")
+    policy.allow_record("lineItems")
+    policy.allow_record("customer")
+    policy.with_links()
+
+    std.sys.Stdio.write_out("safe formula sandbox workbench\npolicy: record.{price, quantity, lineItems, customer} · links allowed\n\naccepted\n")?
+
+    match try run("{price} * {quantity}", c, .CmsBrace, policy, reg, limits) {
+        .Ok(r) => show_ok("cms: {price} * {quantity}", r, "25")?,
+        .Err(e) => show_err("cms: {price} * {quantity}", e)?,
+    }
+    match try run(r"$round($mul($price, 1.07), 1)", c, .KernelFn, policy, reg, limits) {
+        .Ok(r) => show_ok("kernel: $$round($$mul($$price, 1.07), 1)", r, "13.4")?,
+        .Err(e) => show_err("kernel: $$round($$mul($$price, 1.07), 1)", e)?,
+    }
+    match try run(r#"$sum($pluck($lineItems, "amount"))"#, c, .KernelFn, policy, reg, limits) {
+        .Ok(r) => show_ok("kernel: $$sum($$pluck($$lineItems, \"amount\"))", r, "12.5")?,
+        .Err(e) => show_err("kernel: sum/pluck", e)?,
+    }
+
+    std.sys.Stdio.write_out("\nrejected\n")?
+    match try run("{price} + {secret}", c, .CmsBrace, policy, reg, limits) {
+        .Ok(r) => show_ok("cms: {price} + {secret}", r, "")?,
+        .Err(e) => show_err("cms: {price} + {secret}", e)?,
+    }
+    match try run(r"$nope($price)", c, .KernelFn, policy, reg, limits) {
+        .Ok(r) => show_ok("kernel: $$nope($$price)", r, "")?,
+        .Err(e) => show_err("kernel: $$nope($$price)", e)?,
+    }
+    match try run("{price} * (2 + ", c, .CmsBrace, policy, reg, limits) {
+        .Ok(r) => show_ok("cms: {price} * (2 + ", r, "")?,
+        .Err(e) => show_err("cms: {price} * (2 + ", e)?,
+    }
+    let tight = formula.Limits { max_depth: 2, fuel: 100 }
+    match try run("------1", c, .CmsBrace, policy, reg, tight) {
+        .Ok(r) => show_ok("cms: ------1 (max_depth 2)", r, "")?,
+        .Err(e) => show_err("cms: ------1 (max_depth 2)", e)?,
+    }
+    let no_links = Policy.new()
+    no_links.allow_record("customer")
+    match try run(r#"$get($customer, "tier")"#, c, .KernelFn, no_links, reg, limits) {
+        .Ok(r) => show_ok("kernel: $$get without link policy", r, "")?,
+        .Err(e) => show_err("kernel: $$get without link policy", e)?,
+    }
+    let no_lists = formula.Registry.new()
+    match try run(r"$sum($lineItems)", c, .KernelFn, policy, no_lists, limits) {
+        .Ok(r) => show_ok("kernel: $$sum without list registry", r, "")?,
+        .Err(e) => show_err("kernel: $$sum without list registry", e)?,
+    }
+}
+
+// ─────────────────────────── tests ───────────────────────────
+
+priv fn test_ctx() -> formula.Context {
+    let c = formula.Context.new()
+    c.set("price", .List([.Num(12.5)]))
+    c.set("quantity", .Num(2.0))
+    c.set("secret", .Str("do-not-read"))
+    let items = Vec.new<formula.Value>()
+    let it = Map.new<str, formula.Value>()
+    it.insert("amount", .Num(5.0))
+    items.push(.Obj(it))
+    c.set("lineItems", .List(items))
+    let cust = Map.new<str, formula.Value>()
+    cust.insert("tier", .Str("gold"))
+    c.set_link("c_42", .Obj(cust))
+    c.set("customer", .Str("c_42"))
+    c
+}
+
+priv fn base_policy() -> Policy {
+    let p = Policy.new()
+    p.allow_record("price")
+    p.allow_record("quantity")
+    p.allow_record("lineItems")
+    p
+}
+
+test "sandbox accepts allowed formula and reports value, deps, fields, calls" {
+    let c = test_ctx()
+    let reg = formula.Registry.new()
+    reg.register_lists()
+    let limits = formula.Limits { max_depth: 64, fuel: 1000 }
+    let r = run(r"$round($mul($price, $quantity), 1)", c, .KernelFn, base_policy(), reg, limits)?
+    assert match r.value { .Num(n) => n == 25.0, _ => false }
+    assert r.deps.has("record.price") && r.deps.has("record.quantity")
+    assert r.fields.len() == 2 && r.calls.len() == 2
+    assert r.fuel_used > 0 && r.max_depth > 0
+}
+
+test "sandbox projects context to allowed fields and links" {
+    let c = test_ctx()
+    let p = base_policy()
+    let proj = c.project(p.allowed_fields, false)
+    assert formula.run("{price} * 2", proj, .CmsBrace)? is .Num(_)
+    assert formula.run("{secret}", proj, .CmsBrace)? is .Null
+    assert formula.run(r#"$get("c_42", "tier")"#, proj, .KernelFn)? is .Null
+    let p2 = base_policy()
+    p2.with_links()
+    let proj2 = c.project(p2.allowed_fields, true)
+    assert match formula.run(r#"$get("c_42", "tier")"#, proj2, .KernelFn)? {
+        .Str(s) => s == "gold",
+        _ => false,
+    }
+}
+
+test "sandbox rejects disallowed fields and functions statically" {
+    let c = test_ctx()
+    let reg = formula.Registry.new()
+    let limits = formula.Limits { max_depth: 64, fuel: 1000 }
+    let r1 = try run("{price} + {secret}", c, .CmsBrace, base_policy(), reg, limits)
+    assert match r1 {
+        .Ok(_) => false,
+        .Err(e) => e is .FieldNotAllowed(key) && key == "record.secret",
+    }
+    let r2 = try run(r"$nope($price)", c, .KernelFn, base_policy(), reg, limits)
+    assert match r2 {
+        .Ok(_) => false,
+        .Err(e) => e is .FunctionNotAllowed(name) && name == r"$nope",
+    }
+    // Even an untaken branch is rejected by the static pass.
+    let r3 = try run(r"$if(true, $price, $nope())", c, .KernelFn, base_policy(), reg, limits)
+    assert match r3 {
+        .Ok(_) => false,
+        .Err(e) => e is .FunctionNotAllowed(_),
+    }
+}
+
+test "sandbox list builtins must be in the registry and links need policy" {
+    let c = test_ctx()
+    let limits = formula.Limits { max_depth: 64, fuel: 1000 }
+    let reg = formula.Registry.new()
+    let r1 = try run(r#"$sum($pluck($lineItems, "amount"))"#, c, .KernelFn, base_policy(), reg, limits)
+    assert match r1 { .Ok(_) => false, .Err(e) => e is .FunctionNotAllowed(_) }
+    reg.register_lists()
+    let r2 = run(r#"$sum($pluck($lineItems, "amount"))"#, c, .KernelFn, base_policy(), reg, limits)?
+    assert match r2.value { .Num(n) => n == 5.0, _ => false }
+
+    let p = base_policy()
+    let r3 = try run(r#"$get($customer, "tier")"#, c, .KernelFn, p, reg, limits)
+    assert match r3 { .Ok(_) => false, .Err(e) => e is .FieldNotAllowed(_) || e is .FunctionNotAllowed(_) }
+    p.allow_record("customer")
+    let r4 = try run(r#"$get($customer, "tier")"#, c, .KernelFn, p, reg, limits)
+    assert match r4 { .Ok(_) => false, .Err(e) => e is .FunctionNotAllowed(name) && name == r"$get" }
+    p.with_links()
+    let r5 = run(r#"$get($customer, "tier")"#, c, .KernelFn, p, reg, limits)?
+    assert match r5.value { .Str(s) => s == "gold", _ => false }
+    assert r5.deps.has("link:c_42.tier")
+}
+
+test "sandbox parse and budget errors keep kind and span" {
+    let c = test_ctx()
+    let reg = formula.Registry.new()
+    let limits = formula.Limits { max_depth: 64, fuel: 1000 }
+    let r1 = try run("{price} * (2 + ", c, .CmsBrace, base_policy(), reg, limits)
+    assert match r1 {
+        .Ok(_) => false,
+        .Err(e) => e is .Formula(err) && err.kind is .BadPrimary && err.span.start == 15 && err.span.end == 15,
+    }
+    let tight = formula.Limits { max_depth: 2, fuel: 100 }
+    let r2 = try run("------1", c, .CmsBrace, base_policy(), reg, tight)
+    assert match r2 {
+        .Ok(_) => false,
+        .Err(e) => e is .Formula(err) && err.kind is .DepthExceeded,
+    }
+}

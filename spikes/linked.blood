@@ -1,0 +1,484 @@
+/// JSON-LD-style linked-record adapter for computed-property sheets.
+/// Nodes carry "@id"; record fields reference them as {"@id": "c_42"}.
+/// Formulas reach linked nodes with $get($customer, "tier"); pure reference
+/// hops are resolved through the link table and tracked per hop.
+///   blood run linked.main
+namespace linked
+
+/// Parse JSON text into a formula.Value (delegates to formula.parse_json).
+pub fn parse_json(text: str) -> formula.Value fails { std.json.Bad } {
+    formula.parse_json(text)?
+}
+
+/// Serialize a Value to compact JSON (delegates to formula.to_json).
+pub fn to_json(v: formula.Value) -> str {
+    formula.to_json(v)
+}
+
+fn obj_id(v: formula.Value) -> Option<str> {
+    match v {
+        .Obj(m) => match m.get_view("@id") {
+            .Some(id) => match id {
+                .Str(s) => .Some(s.clone()),
+                _ => .None,
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn is_ref(v: formula.Value) -> bool {
+    match v {
+        .Obj(m) => {
+            if m.len() == 1 {
+                match m.get_view("@id") {
+                    .Some(id) => match id {
+                        .Str(_) => true,
+                        _ => false,
+                    },
+                    .None => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A link graph: full JSON-LD-style nodes keyed by their "@id".
+pub struct Graph {
+    nodes: Map<str, formula.Value>
+}
+
+/// Create an empty graph.
+pub fn Graph.new() -> Graph {
+    Graph { nodes: Map.new() }
+}
+
+/// Number of full nodes in the graph.
+pub fn Graph.len(g: Graph) -> u64 {
+    g.nodes.len()
+}
+
+/// Look up a stored node by `@id` (returns a clone).
+pub fn Graph.node(g: Graph, id: str) -> Option<formula.Value> {
+    match g.nodes.get_view(id) {
+        .Some(v) => .Some(formula.clone_value(v)),
+        .None => .None,
+    }
+}
+
+/// Add one full node (an Obj with a string "@id"). Pure reference objects are skipped.
+pub fn Graph.add(mut g: Graph, v: formula.Value) -> bool {
+    if is_ref(v) { return false }
+    match obj_id(v) {
+        .Some(id) => {
+            g.nodes.insert(id, formula.clone_value(v))
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Parse JSON (one node, an array of nodes, or {"@graph": [...]}) and add every
+/// node carrying "@id". Returns how many were added.
+pub fn Graph.add_json(mut g: Graph, text: str) -> u64 fails { std.json.Bad } {
+    let v = parse_json(text)?
+    let added = 0
+    match v {
+        .List(nodes) => {
+            for n in nodes {
+                if g.add(n) { added += 1 }
+            }
+        }
+        .Obj(m) => {
+            let has_graph = false
+            match m.get_view("@graph") {
+                .Some(gv) => match gv {
+                    .List(nodes) => {
+                        has_graph = true
+                        for n in nodes {
+                            if g.add(n) { added += 1 }
+                        }
+                    }
+                    _ => (),
+                }
+                .None => (),
+            }
+            if !has_graph {
+                if g.add(.Obj(m)) { added += 1 }
+            }
+        }
+        _ => (),
+    }
+    added
+}
+
+fn register_embedded(mut ctx: formula.Context, v: formula.Value) {
+    if is_ref(v) { return }
+    match obj_id(v) {
+        .Some(id) => ctx.set_link(id, formula.clone_value(v)),
+        .None => (),
+    }
+    match v {
+        .Obj(m) => {
+            for k in m.keys_view() {
+                match m.get_view(k) {
+                    .Some(child) => register_embedded(mut ctx, formula.clone_value(child)),
+                    .None => (),
+                }
+            }
+        }
+        .List(xs) => {
+            for x in xs {
+                register_embedded(mut ctx, formula.clone_value(x))
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Build the evaluation Context for a record: every graph node becomes a link,
+/// embedded full nodes in the record are registered too, and top-level record
+/// fields (except "@id") become record fields. Reference fields stay as
+/// {"@id": ...} and are followed by $get.
+pub fn Graph.context(g: Graph, record_json: str) -> formula.Context fails { std.json.Bad } {
+    let record = parse_json(record_json)?
+    let ctx = formula.Context.new()
+    for k in g.nodes.keys_view() {
+        match g.nodes.get_view(k) {
+            .Some(v) => ctx.set_link(k, formula.clone_value(v)),
+            .None => (),
+        }
+    }
+    register_embedded(mut ctx, formula.clone_value(record))
+    match record {
+        .Obj(m) => {
+            for k in m.keys_view() {
+                if k != "@id" {
+                    match m.get_view(k) {
+                        .Some(v) => ctx.set(k, formula.clone_value(v)),
+                        .None => (),
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    ctx
+}
+
+// ─────────────────────────── write-back / JSON render ───────────────────────────
+
+/// Update one field on a stored node, preserving other fields.
+/// Returns false when the id is not in the graph.
+pub fn Graph.set_field(mut g: Graph, id: str, field: str, move v: formula.Value) -> bool {
+    match g.nodes.get_view(id) {
+        .Some(node) => match formula.clone_value(node) {
+            .Obj(m) => {
+                m.insert(field.clone(), v)
+                g.nodes.insert(id.clone(), .Obj(m))
+                true
+            }
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Render the whole graph as JSON-LD text: {"@graph":[...]}. Round-trips
+/// through Graph.add_json.
+pub fn Graph.to_json(g: Graph) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(r#"{"@graph":["#)
+    let first = true
+    for k in g.nodes.keys_view() {
+        match g.nodes.get_view(k) {
+            .Some(v) => {
+                if !first { b.push_byte(',') }
+                first = false
+                b.push_str(formula.to_json(formula.clone_value(v)))
+            }
+            .None => (),
+        }
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+/// Write a sheet's computed properties into a stored graph node, skipping
+/// Err values. Returns how many fields were written.
+pub fn Graph.write_computed(mut g: Graph, id: str, sheet: computed.Sheet) -> u64 {
+    let count = 0
+    for name in sheet.names() {
+        let v = sheet.value(name)
+        match v {
+            .Err(_) => (),
+            other => {
+                if g.set_field(id, name, other) { count += 1 }
+            }
+        }
+    }
+    count
+}
+
+/// Merge a sheet's non-Err computed properties into record JSON text, keeping
+/// source fields and returning compact JSON. Non-object input passes through.
+pub fn merge_computed(record_json: str, sheet: computed.Sheet) -> str fails { std.json.Bad } {
+    let rec = parse_json(record_json)?
+    let owned = formula.clone_value(rec)
+    match owned {
+        .Obj(out) => {
+            for name in sheet.names() {
+                let v = sheet.value(name)
+                let skip = match v {
+                    .Err(_) => true,
+                    _ => false,
+                }
+                if !skip {
+                    out.insert(name.clone(), v)
+                }
+            }
+            to_json(.Obj(out))
+        }
+        other => to_json(other),
+    }
+}
+
+// ─────────────────────────── workbench ───────────────────────────
+
+fn join_list(xs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    for x in xs {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(x)
+        i += 1
+    }
+    b.finish()
+}
+
+fn print_pass(s: computed.Sheet) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for name in s.names() {
+        let val = s.text_of(name)
+        let st = s.status_of(name)
+        let deps = join_list(s.deps_of(name))
+        std.sys.Stdio.write_out("  ${name} = ${val}   [${st}]  deps=[${deps}]\n")?
+    }
+}
+
+fn print_edit(s: computed.Sheet, heading: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let recomputed = join_list(s.last_recomputed())
+    std.sys.Stdio.write_out("\n${heading}\n  recomputed: [${recomputed}]\n")?
+    print_pass(s)?
+}
+
+/// Workbench: hydrate JSON-LD, evaluate computed properties and write back.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, computed.EngineError, std.json.Bad } {
+    let graph_json = r#"[{"@id": "c_42", "tier": "gold", "discount": [0.1], "address": {"city": "Paris"}}, {"@id": "org_1", "name": "Turtle Labs", "owner": {"@id": "c_42"}}]"#
+    let record_json = r#"{"@id": "order_1", "item": "Widget", "customer": {"@id": "c_42"}, "lineItems": [{"amount": 5}, {"amount": 7.5}]}"#
+    let graph = Graph.new()
+    let _ = graph.add_json(graph_json)?
+    let n = graph.add_json(record_json)?
+    let has_c42 = graph.node("c_42") is .Some(_)
+    let ctx = graph.context(record_json)?
+    let rules = Vec.new<computed.Rule>()
+    rules.push(computed.Rule { property: "tier", dialect: .KernelFn, expr: r#"$get($customer, "tier")"# })
+    rules.push(computed.Rule { property: "ownerTier", dialect: .KernelFn, expr: r#"$get("org_1", "owner.tier")"# })
+    rules.push(computed.Rule { property: "discount", dialect: .KernelFn, expr: r#"$mul($get($customer, "discount"), 10)"# })
+    rules.push(computed.Rule { property: "extras", dialect: .KernelFn, expr: r#"$sum($pluck($lineItems, "amount"))"# })
+    rules.push(computed.Rule { property: "cityLine", dialect: .KernelFn, expr: r#"$concat($get($customer, "address.city"), ", tier ", $tier)"# })
+    let sheet = computed.Sheet.new(move ctx, rules)?
+
+    std.sys.Stdio.write_out("linked records workbench\n")?
+    std.sys.Stdio.write_out("graph nodes: ${graph.len()} (${n} added, c_42 present: ${has_c42}) · record: item=Widget customer={@id: c_42} lineItems=2\n")?
+    std.sys.Stdio.write_out("\ninitial pass\n")?
+    print_pass(sheet)?
+
+    let newc = Map.new<str, formula.Value>()
+    newc.insert("tier", .Str("platinum"))
+    newc.insert("discount", .List([.Num(0.1)]))
+    let addr = Map.new<str, formula.Value>()
+    addr.insert("city", .Str("Paris"))
+    newc.insert("address", .Obj(addr))
+    sheet.set_link("c_42", .Obj(newc))?
+    print_edit(sheet, "edit linked node c_42.tier := platinum (multi-hop owner.tier follows)")?
+
+    let written = graph.write_computed("order_1", sheet)
+    std.sys.Stdio.write_out("\nwrite-back\n  wrote ${written} computed fields into order_1\n")?
+    match graph.node("order_1") {
+        .Some(v) => std.sys.Stdio.write_out("  order_1 = ${to_json(v)}\n")?,
+        .None => (),
+    }
+    let snapshot = graph.to_json()
+    std.sys.Stdio.write_out("  graph snapshot: ${snapshot.len()} bytes\n")?
+    let merged = merge_computed(record_json, sheet)?
+    std.sys.Stdio.write_out("  merged record: ${merged}\n")?
+}
+
+// ─────────────────────────── tests ───────────────────────────
+
+priv fn str_of(v: formula.Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn num(v: formula.Value) -> f64 {
+    match v {
+        .Num(n) => n,
+        _ => -1.0,
+    }
+}
+
+priv fn has(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+priv fn sample_graph() -> Graph fails { std.json.Bad } {
+    let g = Graph.new()
+    let _ = g.add_json(r#"[{"@id": "c_42", "tier": "gold", "discount": [0.1], "address": {"city": "Paris"}}, {"@id": "org_1", "name": "Turtle Labs", "owner": {"@id": "c_42"}}]"#)?
+    g
+}
+
+priv fn sample_record() -> str {
+    r#"{"item": "Widget", "customer": {"@id": "c_42"}, "lineItems": [{"amount": 5}, {"amount": 7.5}]}"#
+}
+
+test "hydrate resolves @id references and multi-hop links" {
+    let g = Graph.new()
+    let added = g.add_json(r#"[{"@id": "c_42", "tier": "gold", "discount": [0.1], "address": {"city": "Paris"}}, {"@id": "org_1", "name": "Turtle Labs", "owner": {"@id": "c_42"}}]"#)?
+    assert added == 2 && g.len() == 2
+    assert g.node("c_42") is .Some(_) && g.node("nope") is .None
+    let ctx = g.context(sample_record())?
+    assert str_of(formula.run(r#"$get($customer, "tier")"#, ctx, .KernelFn)?) == "gold"
+    assert str_of(formula.run(r#"$get($customer, "address.city")"#, ctx, .KernelFn)?) == "Paris"
+    assert str_of(formula.run(r#"$get("org_1", "owner.tier")"#, ctx, .KernelFn)?) == "gold"
+    assert formula.run(r#"$get("missing", "x")"#, ctx, .KernelFn)? is .Null
+    assert formula.run(r"$get($customer)", ctx, .KernelFn)? is .Obj(_)
+}
+
+test "multi-hop link deps are tracked per hop" {
+    let g = Graph.new()
+    let _ = g.add_json(r#"[{"@id": "c_42", "tier": "gold", "discount": [0.1], "address": {"city": "Paris"}}, {"@id": "org_1", "name": "Turtle Labs", "owner": {"@id": "c_42"}}]"#)?
+    let ctx = g.context(sample_record())?
+    let limits = formula.Limits { max_depth: 64, fuel: 1000 }
+    let ast = formula.parse(r#"$get("org_1", "owner.tier")"#, .KernelFn)?
+    let (v, deps) = formula.evaluate_tracked(ast, ctx, limits)?
+    assert str_of(v) == "gold"
+    assert deps.has("link:org_1.owner.tier")
+    assert deps.has("link:c_42.tier")
+}
+
+test "embedded full nodes hydrate without a graph entry" {
+    let g = Graph.new()
+    let ctx = g.context(r#"{"customer": {"@id": "c_99", "tier": "silver"}}"#)?
+    assert str_of(formula.run(r#"$get($customer, "tier")"#, ctx, .KernelFn)?) == "silver"
+}
+
+test "sheet linked edit recomputes link consumers only" {
+    let g = Graph.new()
+    let _ = g.add_json(r#"[{"@id": "c_42", "tier": "gold", "discount": [0.1], "address": {"city": "Paris"}}, {"@id": "org_1", "name": "Turtle Labs", "owner": {"@id": "c_42"}}]"#)?
+    let ctx = g.context(sample_record())?
+    let rules = Vec.new<computed.Rule>()
+    rules.push(computed.Rule { property: "tier", dialect: .KernelFn, expr: r#"$get($customer, "tier")"# })
+    rules.push(computed.Rule { property: "ownerTier", dialect: .KernelFn, expr: r#"$get("org_1", "owner.tier")"# })
+    rules.push(computed.Rule { property: "extras", dialect: .KernelFn, expr: r#"$sum($pluck($lineItems, "amount"))"# })
+    let s = computed.Sheet.new(move ctx, rules)?
+    assert s.text_of("tier") == "gold"
+    assert s.text_of("ownerTier") == "gold"
+    assert num(s.value("extras")) == 12.5
+    let nc = Map.new<str, formula.Value>()
+    nc.insert("tier", .Str("platinum"))
+    s.set_link("c_42", .Obj(nc))?
+    let rec = s.last_recomputed()
+    assert rec.len() == 2 && has(rec, "tier") && has(rec, "ownerTier")
+    assert s.text_of("tier") == "platinum"
+    assert s.text_of("ownerTier") == "platinum"
+    assert s.status_of("extras") == "cached"
+}
+
+test "to_json serializes values and escapes strings" {
+    let b = std.text.Builder.new()
+    b.push_str("a")
+    b.push_byte(34)
+    b.push_str("b")
+    b.push_byte(92)
+    b.push_byte(10)
+    b.push_byte(9)
+    b.push_byte(1)
+    let raw = b.finish()
+    let out = to_json(.Str(raw.clone()))
+    assert out == r#""a\"b\\\n\t\u0001""#
+    let back = parse_json(out)?
+    assert back is .Str(s) && s == raw
+    assert to_json(.Null) == "null"
+    assert to_json(.Bool(true)) == "true"
+    assert to_json(.Num(12.5)) == "12.5"
+    assert to_json(.Num(50.0)) == "50"
+    assert to_json(.Num(std.f64.NAN)) == "null"
+    assert to_json(.Num(std.f64.INFINITY)) == "null"
+    let one = Vec.new<formula.Value>()
+    one.push(.Num(5.0))
+    assert to_json(.List(one)) == "[5]"
+    assert to_json(.List([.Num(1.0), .Str("x")])) == r#"[1,"x"]"#
+    let obj = Map.new<str, formula.Value>()
+    obj.insert("b", .Num(2.0))
+    obj.insert("a", .List([.Bool(false), .Null]))
+    assert to_json(.Obj(obj)) == r#"{"b":2,"a":[false,null]}"#
+}
+
+test "graph set_field and to_json round-trip" {
+    let g = sample_graph()?
+    assert g.set_field("c_42", "tier", .Str("bronze"))
+    assert !g.set_field("missing", "tier", .Str("x"))
+    assert str_of(formula.run(r#"$get("c_42", "tier")"#, g.context(sample_record())?, .KernelFn)?) == "bronze"
+    let text = g.to_json()
+    assert text.starts_with(r#"{"@graph":["#)
+    let g2 = Graph.new()
+    let added = g2.add_json(text)?
+    assert added == 2 && g2.len() == 2
+    assert g2.node("c_42") is .Some(_)
+    assert str_of(formula.run(r#"$get("c_42", "tier")"#, g2.context(sample_record())?, .KernelFn)?) == "bronze"
+}
+
+test "write computed properties back into graph and record JSON" {
+    let g = sample_graph()?
+    let rec = r#"{"@id": "order_1", "item": "Widget", "customer": {"@id": "c_42"}, "lineItems": [{"amount": 5}, {"amount": 7.5}]}"#
+    let _ = g.add_json(rec)?
+    let ctx = g.context(rec)?
+    let rules = Vec.new<computed.Rule>()
+    rules.push(computed.Rule { property: "tier", dialect: .KernelFn, expr: r#"$get($customer, "tier")"# })
+    rules.push(computed.Rule { property: "extras", dialect: .KernelFn, expr: r#"$sum($pluck($lineItems, "amount"))"# })
+    rules.push(computed.Rule { property: "broken", dialect: .KernelFn, expr: r"$nope()" })
+    let s = computed.Sheet.new(move ctx, rules)?
+    assert g.write_computed("order_1", s) == 2
+    assert g.write_computed("missing", s) == 0
+    match g.node("order_1") {
+        .Some(v) => {
+            assert str_of(formula.run(r#"$get("order_1", "tier")"#, g.context(sample_record())?, .KernelFn)?) == "gold"
+            let m = to_json(v)
+            assert m.contains(r#""tier":"gold""#) && m.contains(r#""extras":12.5"#)
+            assert !m.contains("broken")
+        }
+        .None => assert false,
+    }
+    let merged = merge_computed(rec, s)?
+    assert merged == r#"{"@id":"order_1","item":"Widget","customer":{"@id":"c_42"},"lineItems":[{"amount":5},{"amount":7.5}],"tier":"gold","extras":12.5}"#
+    // stale computed values are overwritten after a linked edit
+    let nc = Map.new<str, formula.Value>()
+    nc.insert("tier", .Str("platinum"))
+    s.set_link("c_42", .Obj(nc))?
+    assert g.write_computed("order_1", s) == 2
+    match g.node("order_1") {
+        .Some(v) => assert to_json(v).contains(r#""tier":"platinum""#),
+        .None => assert false,
+    }
+    assert merge_computed("42", s)? == "42"
+}
